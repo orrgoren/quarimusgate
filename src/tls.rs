@@ -232,4 +232,52 @@ mod tests {
 
         assert!(client.is_err());
     }
+
+    #[tokio::test]
+    async fn idle_tls_handshake_times_out() {
+        let (acceptor, _) = test_server();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let _client = TcpStream::connect(address).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+
+        let error = crate::handle_tls_connection(server, acceptor, Duration::from_millis(100))
+            .await
+            .expect_err("idle TLS handshake must time out");
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn plaintext_connection_is_rejected() {
+        use tokio::io::AsyncWriteExt;
+
+        let (acceptor, _) = test_server();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+
+        let error = crate::handle_tls_connection(server, acceptor, TEST_TIMEOUT)
+            .await
+            .expect_err("plaintext connection must be rejected");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        assert!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>())
+                .is_some()
+        );
+    }
 }
