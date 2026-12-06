@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+  pull_request:
 
 permissions:
   contents: read
@@ -11,15 +12,16 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: checkout
-        uses: actions/v4
+        uses: actions/checkout@v4
         with:
-          presist-credentials: false
+          persist-credentials: false
 
       - name: install Rust
-        run: rusetup show
+        run: rustup show
 
       - name: format
         run: cargo fmt --check
