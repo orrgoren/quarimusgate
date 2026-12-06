@@ -1,0 +1,34 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: checkout
+        uses: actions/v4
+        with:
+          presist-credentials: false
+
+      - name: install Rust
+        run: rusetup show
+
+      - name: format
+        run: cargo fmt --check
+
+      - name: lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: test
+        run: cargo test --locked
+
+      - name: build
+        run: cargo build --release --locked
