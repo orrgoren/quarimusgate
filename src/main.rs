@@ -147,55 +147,6 @@ async fn handle_tls_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    async fn handle_connection(
-        mut stream: TcpStream,
-        connection_timeout: Duration,
-    ) -> io::Result<()> {
-        let mut buffer = [0u8; 1024];
-
-        timeout(connection_timeout, stream.read(&mut buffer)).await??;
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn connection_closes_after_receiving_data() -> io::Result<()> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-
-        let mut client = TcpStream::connect(address).await?;
-        let (server, _) = listener.accept().await?;
-
-        client.write_all(b"hello").await?;
-
-        handle_connection(server, CONNECTION_TIMEOUT).await?;
-
-        let mut buffer = [0u8; 1];
-        let bytes_read = timeout(Duration::from_secs(1), client.read(&mut buffer)).await??;
-
-        assert_eq!(bytes_read, 0);
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn idle_connection_times_out() -> io::Result<()> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-
-        let _client = TcpStream::connect(address).await?;
-        let (server, _) = listener.accept().await?;
-
-        let error = handle_connection(server, Duration::from_millis(100))
-            .await
-            .expect_err("idle connection should time out");
-
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-
-        Ok(())
-    }
 
     #[tokio::test]
     async fn connection_permit_is_released_after_task_completion() {
