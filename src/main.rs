@@ -84,6 +84,14 @@ async fn main() -> io::Result<()> {
 
     println!("Draining active connections...");
 
+    drain_connections(&mut tasks, SHUTDOWN_TIMEOUT).await;
+
+    println!("QuarimusGate stopped.");
+
+    Ok(())
+}
+
+async fn drain_connections(tasks: &mut JoinSet<()>, shutdown_timeout: Duration) {
     let drain = async {
         while let Some(result) = tasks.join_next().await {
             if let Err(error) = result {
@@ -92,14 +100,10 @@ async fn main() -> io::Result<()> {
         }
     };
 
-    if timeout(SHUTDOWN_TIMEOUT, drain).await.is_err() {
+    if timeout(shutdown_timeout, drain).await.is_err() {
         eprintln!("Shutdown deadline exceeded. Aborting remaining tasks.");
         tasks.shutdown().await;
     }
-
-    println!("QuarimusGate stopped.");
-
-    Ok(())
 }
 
 async fn handle_connection(mut stream: TcpStream, connection_timeout: Duration) -> io::Result<()> {
