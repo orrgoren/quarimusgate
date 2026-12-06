@@ -15,6 +15,7 @@ tokio = { version = "1.54.1", features = [
     "sync",
     "time",
     "io-util",
+    "signal",
 ] }
 
 [lints.rust]
