@@ -207,4 +207,29 @@ mod tests {
 
         assert!(server.is_err());
     }
+
+    #[tokio::test]
+    async fn incompatible_key_exchange_is_rejected() {
+        let (acceptor, certificate) = test_server();
+
+        let connector = test_client(
+            trusted_roots(certificate),
+            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let error = server.expect_err("incompatible key exchange must be rejected");
+
+        assert!(matches!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::NoKxGroupsInCommon
+            ))
+        ));
+
+        assert!(client.is_err());
+    }
 }
