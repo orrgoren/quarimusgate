@@ -13,6 +13,15 @@ pub fn create_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor,
 
     let private_key = PrivateKeyDer::from_pem_file(key_path)?;
 
+    let config = build_server_config(certificates, private_key)?;
+
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+fn build_server_config(
+    certificates: Vec<CertificateDer<'static>>,
+    private_key: PrivateKeyDer<'static>,
+) -> Result<ServerConfig, rustls::Error> {
     let mut provider = aws_lc_rs::default_provider();
 
     provider.kx_groups = vec![aws_lc_rs::kx_group::X25519];
@@ -26,5 +35,5 @@ pub fn create_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor,
     config.send_tls13_tickets = 0;
     config.session_storage = Arc::new(NoServerSessionStorage {});
 
-    Ok(TlsAcceptor::from(Arc::new(config)))
+    Ok(config)
 }
