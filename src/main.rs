@@ -29,6 +29,7 @@ async fn main() -> io::Result<()> {
     let mut accept_retry_at = Instant::now();
 
     loop {
+        let can_accept = Instant::now() >= accept_retry_at;
         tokio::select! {
             biased;
 
@@ -43,7 +44,7 @@ async fn main() -> io::Result<()> {
             }
 
             _ = tokio::time::sleep_until(accept_retry_at),
-                if Instant::now() < accept_retry_at => {}
+                if !can_accept => {}
 
             Some(result) = tasks.join_next() => {
                 if let Err(error) = result {
@@ -51,7 +52,7 @@ async fn main() -> io::Result<()> {
                 }
             }
 
-            result = listener.accept(), if Instant::now() >= accept_retry_at => {
+            result = listener.accept(), if can_accept => {
                 let (stream, peer_addr) = match result {
                     Ok(connection) => connection,
                     Err(error) => {
@@ -71,7 +72,7 @@ async fn main() -> io::Result<()> {
                 tasks.spawn(async move {
                     let _permit = permit;
 
-                    if let Err(error) = handle_connection(stream).await {
+                    if let Err(error) = handle_connection(stream, CONNECTION_TIMEOUT).await {
                         eprintln!("Connection {peer_addr} failed: {error}");
                     }
                 });
@@ -101,10 +102,10 @@ async fn main() -> io::Result<()> {
     Ok(())
 }
 
-async fn handle_connection(mut stream: TcpStream) -> io::Result<()> {
+async fn handle_connection(mut stream: TcpStream, connection_timeout: Duration) -> io::Result<()> {
     let mut buffer = [0u8; 1024];
 
-    timeout(CONNECTION_TIMEOUT, stream.read(&mut buffer)).await??;
+    timeout(connection_timeout, stream.read(&mut buffer)).await??;
 
     Ok(())
 }
