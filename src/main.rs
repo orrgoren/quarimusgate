@@ -175,4 +175,46 @@ mod tests {
         assert_eq!(connections.available_permits(), 1);
         assert!(connections.try_acquire().is_ok());
     }
+
+    #[tokio::test]
+    async fn shutdown_drains_active_tasks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut tasks = JoinSet::new();
+        let completed = Arc::new(AtomicBool::new(false));
+        let task_completed = Arc::clone(&completed);
+
+        tasks.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            task_completed.store(true, Ordering::SeqCst);
+        });
+
+        drain_connections(&mut tasks, Duration::from_secs(1)).await;
+
+        assert!(completed.load(Ordering::SeqCst));
+        assert!(tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_aborts_tasks_after_deadline() {
+        let mut tasks = JoinSet::new();
+        let connections = Arc::new(Semaphore::new(1));
+
+        let permit = Arc::clone(&connections)
+            .try_acquire_owned()
+            .expect("connection should be admitted");
+
+        tasks.spawn(async move {
+            let _permit = permit;
+
+            std::future::pending::<()>().await;
+        });
+
+        assert_eq!(connections.available_permits(), 0);
+
+        drain_connections(&mut tasks, Duration::from_millis(50)).await;
+
+        assert!(tasks.is_empty());
+        assert_eq!(connections.available_permits(), 1);
+    }
 }
