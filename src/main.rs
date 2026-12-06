@@ -7,12 +7,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 const LISTEN_ADDR: &str = "127.0.0.1:8443";
 const MAX_CONNECTIONS: usize = 128;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
@@ -24,6 +25,8 @@ async fn main() -> io::Result<()> {
     let mut tasks = JoinSet::new();
 
     println!("QuarimusGate listening on {}", listener.local_addr()?);
+
+    let mut accept_retry_at = Instant::now();
 
     loop {
         tokio::select! {
@@ -39,14 +42,24 @@ async fn main() -> io::Result<()> {
                 break;
             }
 
+            _ = tokio::time::sleep_until(accept_retry_at),
+                if Instant::now() < accept_retry_at => {}
+
             Some(result) = tasks.join_next() => {
                 if let Err(error) = result {
                     eprintln!("Connection task failed: {error}");
                 }
             }
 
-            result = listener.accept() => {
-                let (stream, peer_addr) = result?;
+            result = listener.accept(), if Instant::now() >= accept_retry_at => {
+                let (stream, peer_addr) = match result {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        eprintln!("TCP accept failed: {error}");
+                        accept_retry_at = Instant::now() + ACCEPT_RETRY_DELAY;
+                        continue;
+                    }
+                };
 
                 let Ok(permit) =
                     Arc::clone(&connections).try_acquire_owned()
