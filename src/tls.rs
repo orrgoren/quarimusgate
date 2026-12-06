@@ -159,4 +159,52 @@ mod tests {
             Some(NamedGroup::X25519),
         );
     }
+
+    #[tokio::test]
+    async fn untrusted_certificate_is_rejected() {
+        let (acceptor, _) = test_server();
+
+        let connector = test_client(RootCertStore::empty(), vec![aws_lc_rs::kx_group::X25519]);
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let error = client.expect_err("untrusted certificate must be rejected");
+
+        assert!(matches!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        ));
+
+        assert!(server.is_err());
+    }
+
+    #[tokio::test]
+    async fn incorrect_hostname_is_rejected() {
+        let (acceptor, certificate) = test_server();
+
+        let connector = test_client(
+            trusted_roots(certificate),
+            vec![aws_lc_rs::kx_group::X25519],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "invalid.example.com").await;
+
+        let error = client.expect_err("incorrect hostname must be rejected");
+
+        assert!(matches!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName
+                    | rustls::CertificateError::NotValidForNameContext { .. }
+            ))
+        ));
+
+        assert!(server.is_err());
+    }
 }
