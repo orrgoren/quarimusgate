@@ -8,6 +8,7 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs"] }
 tokio = { version = "1.54.1", features = [
     "rt-multi-thread",
     "macros",
@@ -17,6 +18,7 @@ tokio = { version = "1.54.1", features = [
     "io-util",
     "signal",
 ] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 
 [lints.rust]
 unsafe_code = "forbid"
