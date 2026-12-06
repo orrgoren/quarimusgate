@@ -1,13 +1,18 @@
+mod tls;
+
+use std::error::Error;
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
+use tokio_rustls::TlsAcceptor;
 
 const LISTEN_ADDR: &str = "127.0.0.1:8443";
 const MAX_CONNECTIONS: usize = 128;
@@ -16,9 +21,14 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 #[tokio::main]
-async fn main() -> io::Result<()> {
+async fn main() -> Result<(), Box<dyn Error>> {
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
+
+    let acceptor =
+        tls::create_acceptor(Path::new("certs/server.crt"), Path::new("certs/server.key"))?;
+
+    println!("TLS 1.3 configuration loaded");
 
     let listener = TcpListener::bind(LISTEN_ADDR).await?;
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -69,10 +79,13 @@ async fn main() -> io::Result<()> {
                     continue;
                 };
 
+                let acceptor = acceptor.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
 
-                    if let Err(error) = handle_connection(stream, CONNECTION_TIMEOUT).await {
+                    if let Err(error) =
+                        handle_tls_connection(stream, acceptor, CONNECTION_TIMEOUT).await
+                    {
                         eprintln!("Connection {peer_addr} failed: {error}");
                     }
                 });
@@ -106,10 +119,27 @@ async fn drain_connections(tasks: &mut JoinSet<()>, shutdown_timeout: Duration) 
     }
 }
 
-async fn handle_connection(mut stream: TcpStream, connection_timeout: Duration) -> io::Result<()> {
-    let mut buffer = [0u8; 1024];
+async fn handle_tls_connection(
+    stream: TcpStream,
+    acceptor: TlsAcceptor,
+    handshake_timeout: Duration,
+) -> io::Result<()> {
+    let mut stream = timeout(handshake_timeout, acceptor.accept(stream)).await??;
 
-    timeout(connection_timeout, stream.read(&mut buffer)).await??;
+    let connection = stream.get_ref().1;
+
+    println!(
+        "TLS handshake completed: version={:?}, group={:?}, cipher={:?}",
+        connection.protocol_version(),
+        connection
+            .negotiated_key_exchange_group()
+            .map(|group| group.name()),
+        connection
+            .negotiated_cipher_suite()
+            .map(|suite| suite.suite()),
+    );
+
+    timeout(handshake_timeout, stream.shutdown()).await??;
 
     Ok(())
 }
@@ -117,7 +147,18 @@ async fn handle_connection(mut stream: TcpStream, connection_timeout: Duration) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn handle_connection(
+        mut stream: TcpStream,
+        connection_timeout: Duration,
+    ) -> io::Result<()> {
+        let mut buffer = [0u8; 1024];
+
+        timeout(connection_timeout, stream.read(&mut buffer)).await??;
+
+        Ok(())
+    }
 
     #[tokio::test]
     async fn connection_closes_after_receiving_data() -> io::Result<()> {
