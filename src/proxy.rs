@@ -100,6 +100,8 @@ impl Upstream {
     {
         let (mut parts, body) = request.into_parts();
 
+        validate_framing(&parts.headers, parts.version)?;
+
         if parts.method == Method::CONNECT || parts.headers.contains_key(header::UPGRADE) {
             return Err(ProxyError::UnsupportedRequest);
         }
@@ -153,6 +155,9 @@ impl Upstream {
                 .map_err(|_| ProxyError::UpstreamFailure)?;
 
             let (mut parts, body) = response.into_parts();
+
+            validate_framing(&parts.headers, parts.version)
+                .map_err(|_| ProxyError::UpstreamFailure)?;
 
             if parts.status == StatusCode::SWITCHING_PROTOCOLS {
                 return Err(ProxyError::UpstreamFailure);
@@ -237,6 +242,52 @@ impl ProxyError {
             Self::UpstreamFailure | Self::UpstreamResponseTooLarge => StatusCode::BAD_GATEWAY,
         }
     }
+}
+
+fn validate_framing(headers: &HeaderMap, version: Version) -> Result<(), ProxyError> {
+    let mut content_lengths = headers.get_all(header::CONTENT_LENGTH).iter();
+
+    let content_length = content_lengths.next();
+
+    if content_lengths.next().is_some() {
+        return Err(ProxyError::InvalidRequest);
+    }
+
+    if let Some(value) = content_length {
+        let value = value.as_bytes();
+
+        if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+            return Err(ProxyError::InvalidRequest);
+        }
+
+        let value = std::str::from_utf8(value).map_err(|_| ProxyError::InvalidRequest)?;
+
+        value
+            .parse::<u64>()
+            .map_err(|_| ProxyError::InvalidRequest)?;
+    }
+
+    let mut transfer_encodings = headers.get_all(header::TRANSFER_ENCODING).iter();
+
+    if let Some(value) = transfer_encodings.next() {
+        if content_length.is_some()
+            || version != Version::HTTP_11
+            || transfer_encodings.next().is_some()
+        {
+            return Err(ProxyError::InvalidRequest);
+        }
+
+        let value = value.to_str().map_err(|_| ProxyError::InvalidRequest)?;
+
+        if !value
+            .trim_matches([' ', '\t'])
+            .eq_ignore_ascii_case("chunked")
+        {
+            return Err(ProxyError::InvalidRequest);
+        }
+    }
+
+    Ok(())
 }
 
 fn sanitize_headers(headers: &mut HeaderMap) -> Result<(), ProxyError> {
@@ -599,6 +650,163 @@ mod tests {
             );
 
             assert_eq!(headers, original, "Headers partially modified for {value}",);
+        }
+    }
+
+    #[test]
+    fn absent_framing_headers_are_accepted() {
+        assert_eq!(
+            validate_framing(&HeaderMap::new(), Version::HTTP_11,),
+            Ok(()),
+        );
+    }
+
+    #[test]
+    fn valid_content_lengths_are_accepted() {
+        for value in ["0", "1", "1024", "1048576"] {
+            let mut headers = HeaderMap::new();
+
+            headers.insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(value).unwrap(),
+            );
+
+            assert_eq!(validate_framing(&headers, Version::HTTP_11,), Ok(()),);
+        }
+    }
+
+    #[test]
+    fn invalid_content_lengths_are_rejected() {
+        for value in [
+            "",
+            "-1",
+            "+1",
+            "abc",
+            "1.5",
+            "10, 10",
+            "10, 20",
+            "18446744073709551616",
+        ] {
+            let mut headers = HeaderMap::new();
+
+            headers.insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(value).unwrap(),
+            );
+
+            assert_eq!(
+                validate_framing(&headers, Version::HTTP_11,),
+                Err(ProxyError::InvalidRequest),
+                "Unexpectedly accepted {value:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_content_lengths_are_rejected() {
+        for second in ["10", "20"] {
+            let mut headers = HeaderMap::new();
+
+            headers.append(header::CONTENT_LENGTH, HeaderValue::from_static("10"));
+
+            headers.append(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(second).unwrap(),
+            );
+
+            assert_eq!(
+                validate_framing(&headers, Version::HTTP_11,),
+                Err(ProxyError::InvalidRequest),
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_framing_headers_are_rejected() {
+        let mut headers = HeaderMap::new();
+
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("10"));
+
+        headers.insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+
+        assert_eq!(
+            validate_framing(&headers, Version::HTTP_11,),
+            Err(ProxyError::InvalidRequest),
+        );
+    }
+
+    #[test]
+    fn chunked_framing_is_accepted_for_http1() {
+        for value in ["chunked", "Chunked", "CHUNKED"] {
+            let mut headers = HeaderMap::new();
+
+            headers.insert(
+                header::TRANSFER_ENCODING,
+                HeaderValue::from_str(value).unwrap(),
+            );
+
+            assert_eq!(validate_framing(&headers, Version::HTTP_11,), Ok(()),);
+        }
+    }
+
+    #[test]
+    fn unsupported_transfer_encodings_are_rejected() {
+        for value in [
+            "",
+            "gzip",
+            "identity",
+            "gzip, chunked",
+            "chunked, gzip",
+            "chunked, chunked",
+        ] {
+            let mut headers = HeaderMap::new();
+
+            headers.insert(
+                header::TRANSFER_ENCODING,
+                HeaderValue::from_str(value).unwrap(),
+            );
+
+            assert_eq!(
+                validate_framing(&headers, Version::HTTP_11,),
+                Err(ProxyError::InvalidRequest),
+            );
+        }
+
+        let mut headers = HeaderMap::new();
+
+        headers.append(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+
+        headers.append(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+
+        assert_eq!(
+            validate_framing(&headers, Version::HTTP_11,),
+            Err(ProxyError::InvalidRequest),
+        );
+    }
+
+    #[test]
+    fn transfer_encoding_requires_http11() {
+        let mut headers = HeaderMap::new();
+
+        headers.insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+
+        for version in [Version::HTTP_10, Version::HTTP_2] {
+            assert_eq!(
+                validate_framing(&headers, version),
+                Err(ProxyError::InvalidRequest),
+            );
         }
     }
 }
