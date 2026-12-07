@@ -204,8 +204,44 @@ fn text_response(status: StatusCode, message: &'static [u8]) -> Response<Full<By
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use hyper::body::{Frame, SizeHint};
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(1);
+
+    struct TestBody {
+        frames: VecDeque<Result<Frame<Bytes>, io::Error>>,
+        stall: bool,
+    }
+
+    impl Body for TestBody {
+        type Data = Bytes;
+        type Error = io::Error;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            let body = self.get_mut();
+
+            if let Some(frame) = body.frames.pop_front() {
+                return Poll::Ready(Some(frame));
+            }
+
+            if body.stall {
+                Poll::Pending
+            } else {
+                Poll::Ready(None)
+            }
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            SizeHint::default()
+        }
+    }
 
     #[tokio::test]
     async fn empty_request_body_is_accepted() {
@@ -340,5 +376,153 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE,);
 
         assert_eq!(requests.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn fragmented_body_at_exact_limit_is_accepted() {
+        let body = TestBody {
+            frames: VecDeque::from([
+                Ok(Frame::data(Bytes::from(vec![0; 512]))),
+                Ok(Frame::data(Bytes::from(vec![0; 512]))),
+            ]),
+            stall: false,
+        };
+
+        assert_eq!(validate_body(body, 1024, TEST_TIMEOUT).await, Ok(()),);
+    }
+
+    #[tokio::test]
+    async fn fragmented_body_over_limit_is_rejected() {
+        let body = TestBody {
+            frames: VecDeque::from([
+                Ok(Frame::data(Bytes::from(vec![0; 512]))),
+                Ok(Frame::data(Bytes::from(vec![0; 512]))),
+                Ok(Frame::data(Bytes::from_static(b"x"))),
+            ]),
+            stall: false,
+        };
+
+        assert_eq!(
+            validate_body(body, 1024, TEST_TIMEOUT).await,
+            Err(RequestBodyError::TooLarge),
+        );
+    }
+
+    #[tokio::test]
+    async fn request_body_transport_error_is_rejected() {
+        let body = TestBody {
+            frames: VecDeque::from([
+                Ok(Frame::data(Bytes::from_static(b"hello"))),
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "simulated connection reset",
+                )),
+            ]),
+            stall: false,
+        };
+
+        assert_eq!(
+            validate_body(body, 1024, TEST_TIMEOUT).await,
+            Err(RequestBodyError::InvalidBody),
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_request_body_times_out() {
+        let body = TestBody {
+            frames: VecDeque::from([Ok(Frame::data(Bytes::from_static(b"partial")))]),
+            stall: true,
+        };
+
+        let result = validate_body(body, 1024, Duration::from_millis(50)).await;
+
+        assert_eq!(result, Err(RequestBodyError::Timeout),);
+    }
+
+    #[tokio::test]
+    async fn body_timeout_releases_request_permit() {
+        let requests = Arc::new(Semaphore::new(1));
+
+        let body = TestBody {
+            frames: VecDeque::new(),
+            stall: true,
+        };
+
+        let response =
+            process_request(body, Arc::clone(&requests), 1024, Duration::from_millis(50)).await;
+
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT,);
+
+        assert_eq!(requests.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_active_request_restores_capacity() {
+        let requests = Arc::new(Semaphore::new(1));
+
+        let body = TestBody {
+            frames: VecDeque::new(),
+            stall: true,
+        };
+
+        let active_request =
+            process_request(body, Arc::clone(&requests), 1024, Duration::from_secs(60));
+
+        let mut active_request = Box::pin(active_request);
+
+        std::future::poll_fn(|cx| {
+            use std::future::Future;
+
+            assert!(matches!(active_request.as_mut().poll(cx), Poll::Pending,));
+
+            Poll::Ready(())
+        })
+        .await;
+
+        assert_eq!(requests.available_permits(), 0);
+
+        let rejected = process_request(
+            Full::new(Bytes::new()),
+            Arc::clone(&requests),
+            1024,
+            TEST_TIMEOUT,
+        )
+        .await;
+
+        assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE,);
+
+        drop(active_request);
+
+        assert_eq!(requests.available_permits(), 1);
+
+        let accepted = process_request(
+            Full::new(Bytes::new()),
+            Arc::clone(&requests),
+            1024,
+            TEST_TIMEOUT,
+        )
+        .await;
+
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert_eq!(requests.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn repeated_invalid_requests_do_not_leak_permits() {
+        let requests = Arc::new(Semaphore::new(4));
+
+        for _ in 0..100 {
+            let response = process_request(
+                Full::new(Bytes::from(vec![0; 1025])),
+                Arc::clone(&requests),
+                1024,
+                TEST_TIMEOUT,
+            )
+            .await;
+
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE,);
+
+            assert_eq!(requests.available_permits(), 4);
+        }
     }
 }
