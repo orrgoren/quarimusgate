@@ -1,19 +1,66 @@
 use std::error::Error;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use rustls::ServerConfig;
+use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use rustls::server::NoServerSessionStorage;
 use tokio_rustls::TlsAcceptor;
 
-pub fn create_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor, Box<dyn Error>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TlsPolicy {
+    #[default]
+    PreferPq,
+    RequirePq,
+    Classical,
+}
+
+impl FromStr for TlsPolicy {
+    type Err = std::io::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "prefer-pq" => Ok(Self::PreferPq),
+            "require-pq" => Ok(Self::RequirePq),
+            "classical" => Ok(Self::Classical),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid TLS policy. Expected prefer-pq, require-pq, or classical",
+            )),
+        }
+    }
+}
+
+impl TlsPolicy {
+    fn crypto_provider(self) -> CryptoProvider {
+        let mut provider = aws_lc_rs::default_provider();
+
+        provider.kx_groups = match self {
+            Self::PreferPq => vec![
+                aws_lc_rs::kx_group::X25519MLKEM768,
+                aws_lc_rs::kx_group::X25519,
+            ],
+            Self::RequirePq => vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            Self::Classical => vec![aws_lc_rs::kx_group::X25519],
+        };
+
+        provider
+    }
+}
+
+pub fn create_acceptor(
+    cert_path: &Path,
+    key_path: &Path,
+    policy: TlsPolicy,
+) -> Result<TlsAcceptor, Box<dyn Error>> {
     let certificates = CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
 
     let private_key = PrivateKeyDer::from_pem_file(key_path)?;
 
-    let config = build_server_config(certificates, private_key)?;
+    let config = build_server_config(certificates, private_key, policy)?;
 
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
@@ -21,13 +68,9 @@ pub fn create_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor,
 fn build_server_config(
     certificates: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
+    policy: TlsPolicy,
 ) -> Result<ServerConfig, rustls::Error> {
-    let mut provider = aws_lc_rs::default_provider();
-
-    provider.kx_groups = vec![
-        aws_lc_rs::kx_group::X25519MLKEM768,
-        aws_lc_rs::kx_group::X25519,
-    ];
+    let provider = policy.crypto_provider();
 
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -58,7 +101,7 @@ mod tests {
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-    fn test_server() -> (TlsAcceptor, CertificateDer<'static>) {
+    fn test_server_with_policy(policy: TlsPolicy) -> (TlsAcceptor, CertificateDer<'static>) {
         let certified_key = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
 
         let certificate = certified_key.cert.der().clone();
@@ -67,9 +110,13 @@ mod tests {
             certified_key.signing_key.serialize_der(),
         ));
 
-        let config = build_server_config(vec![certificate.clone()], private_key).unwrap();
+        let config = build_server_config(vec![certificate.clone()], private_key, policy).unwrap();
 
         (TlsAcceptor::from(Arc::new(config)), certificate)
+    }
+
+    fn test_server() -> (TlsAcceptor, CertificateDer<'static>) {
+        test_server_with_policy(TlsPolicy::default())
     }
 
     fn test_client(
@@ -331,6 +378,160 @@ mod tests {
             vec![
                 aws_lc_rs::kx_group::X25519MLKEM768,
                 aws_lc_rs::kx_group::X25519,
+            ],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let server = server.unwrap();
+        let client = client.unwrap();
+
+        assert_eq!(
+            server
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519MLKEM768),
+        );
+
+        assert_eq!(
+            client
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519MLKEM768),
+        );
+    }
+
+    #[test]
+    fn prefer_pq_allows_both_groups() {
+        let provider = TlsPolicy::default().crypto_provider();
+
+        let groups: Vec<_> = provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+
+        assert_eq!(
+            groups,
+            vec![NamedGroup::X25519MLKEM768, NamedGroup::X25519,]
+        );
+    }
+
+    #[test]
+    fn require_pq_allows_only_hybrid() {
+        let provider = TlsPolicy::RequirePq.crypto_provider();
+
+        assert_eq!(provider.kx_groups.len(), 1);
+        assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768,);
+    }
+
+    #[test]
+    fn classical_allows_only_x25519() {
+        let provider = TlsPolicy::Classical.crypto_provider();
+
+        assert_eq!(provider.kx_groups.len(), 1);
+        assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519,);
+    }
+
+    #[test]
+    fn valid_tls_policies_are_parsed() {
+        assert_eq!(
+            "prefer-pq".parse::<TlsPolicy>().unwrap(),
+            TlsPolicy::PreferPq,
+        );
+
+        assert_eq!(
+            "require-pq".parse::<TlsPolicy>().unwrap(),
+            TlsPolicy::RequirePq,
+        );
+
+        assert_eq!(
+            "classical".parse::<TlsPolicy>().unwrap(),
+            TlsPolicy::Classical,
+        );
+    }
+
+    #[test]
+    fn invalid_tls_policies_are_rejected() {
+        for value in ["", "invalid", "require_pq", "REQUIRE-PQ"] {
+            assert_eq!(
+                value.parse::<TlsPolicy>().unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn require_pq_accepts_hybrid_client() {
+        let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
+
+        let connector = test_client(
+            trusted_roots(certificate),
+            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let server = server.unwrap();
+        let client = client.unwrap();
+
+        assert_eq!(
+            server
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519MLKEM768),
+        );
+
+        assert_eq!(
+            client
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519MLKEM768),
+        );
+    }
+
+    #[tokio::test]
+    async fn require_pq_rejects_classical_client() {
+        let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
+
+        let connector = test_client(
+            trusted_roots(certificate),
+            vec![aws_lc_rs::kx_group::X25519],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let error = server.expect_err("strict PQ policy must reject classical clients");
+
+        assert!(matches!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::NoKxGroupsInCommon
+            ))
+        ));
+
+        assert!(client.is_err());
+    }
+
+    #[tokio::test]
+    async fn require_pq_negotiates_hybrid_with_classical_first_client() {
+        let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
+
+        let connector = test_client(
+            trusted_roots(certificate),
+            vec![
+                aws_lc_rs::kx_group::X25519,
+                aws_lc_rs::kx_group::X25519MLKEM768,
             ],
         );
 
