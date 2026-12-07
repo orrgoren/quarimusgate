@@ -60,7 +60,7 @@ pub async fn serve(stream: TlsStream<TcpStream>, requests: Arc<Semaphore>) -> io
     serve_with_deadline(stream, requests, HTTP_CONNECTION_MAX_LIFETIME).await
 }
 
-async fn serve_with_deadline(
+pub(crate) async fn serve_with_deadline(
     stream: TlsStream<TcpStream>,
     requests: Arc<Semaphore>,
     max_lifetime: Duration,

@@ -89,6 +89,8 @@ fn build_server_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Semaphore;
 
     use rcgen::generate_simple_self_signed;
     use rustls::crypto::SupportedKxGroup;
@@ -125,14 +127,24 @@ mod tests {
         roots: RootCertStore,
         groups: Vec<&'static dyn SupportedKxGroup>,
     ) -> TlsConnector {
+        test_client_with_alpn(roots, groups, vec![])
+    }
+
+    fn test_client_with_alpn(
+        roots: RootCertStore,
+        groups: Vec<&'static dyn SupportedKxGroup>,
+        alpn: Vec<Vec<u8>>,
+    ) -> TlsConnector {
         let mut provider = aws_lc_rs::default_provider();
         provider.kx_groups = groups;
 
-        let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
+
+        config.alpn_protocols = alpn;
 
         TlsConnector::from(Arc::new(config))
     }
@@ -664,5 +676,217 @@ mod tests {
             server_group,
             Some(NamedGroup::X25519) | Some(NamedGroup::X25519MLKEM768)
         ));
+    }
+
+    #[tokio::test]
+    async fn hybrid_tls_serves_http1_request() {
+        let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
+
+        let connector = test_client_with_alpn(
+            trusted_roots(certificate),
+            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            vec![b"http/1.1".to_vec()],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let server = server.unwrap();
+        let mut client = client.unwrap();
+
+        assert_eq!(
+            client.get_ref().1.alpn_protocol(),
+            Some(b"http/1.1".as_slice()),
+        );
+
+        assert_eq!(
+            client
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519MLKEM768),
+        );
+
+        let requests = Arc::new(Semaphore::new(1));
+
+        let server_task =
+            crate::http::serve_with_deadline(server, Arc::clone(&requests), TEST_TIMEOUT);
+
+        let client_task = async {
+            client
+                .write_all(
+                    b"GET / HTTP/1.1\r\n\
+                  Host: localhost\r\n\
+                  Connection: close\r\n\
+                  \r\n",
+                )
+                .await
+                .unwrap();
+
+            client.flush().await.unwrap();
+
+            let mut response = Vec::new();
+
+            client.read_to_end(&mut response).await.unwrap();
+
+            response
+        };
+
+        let (server_result, response) = timeout(TEST_TIMEOUT, async {
+            tokio::join!(server_task, client_task)
+        })
+        .await
+        .expect("HTTPS request exceeded test deadline");
+
+        server_result.unwrap();
+
+        let response = String::from_utf8(response).unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200 "));
+        assert!(response.ends_with("\r\n\r\nQuarimusGate\n"));
+        assert_eq!(requests.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn hybrid_tls_rejects_oversized_http1_body() {
+        let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
+
+        let connector = test_client_with_alpn(
+            trusted_roots(certificate),
+            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            vec![b"http/1.1".to_vec()],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let server = server.unwrap();
+        let mut client = client.unwrap();
+
+        let requests = Arc::new(Semaphore::new(1));
+
+        let server_task =
+            crate::http::serve_with_deadline(server, Arc::clone(&requests), TEST_TIMEOUT);
+
+        let client_task = async {
+            client
+                .write_all(
+                    b"POST / HTTP/1.1\r\n\
+                  Host: localhost\r\n\
+                  Content-Length: 1048577\r\n\
+                  Connection: close\r\n\
+                  \r\n",
+                )
+                .await
+                .unwrap();
+
+            client.flush().await.unwrap();
+
+            let mut response = Vec::new();
+
+            client.read_to_end(&mut response).await.unwrap();
+
+            response
+        };
+
+        let (server_result, response) = timeout(TEST_TIMEOUT, async {
+            tokio::join!(server_task, client_task)
+        })
+        .await
+        .expect("Oversized request exceeded test deadline");
+
+        server_result.unwrap();
+
+        let response = String::from_utf8(response).unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 413 "));
+        assert_eq!(requests.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_http2_connection_expires_and_releases_permit() {
+        let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
+
+        let connector = test_client_with_alpn(
+            trusted_roots(certificate),
+            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            vec![b"h2".to_vec()],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let server = server.unwrap();
+        let client = client.unwrap();
+
+        assert_eq!(client.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()),);
+
+        let connections = Arc::new(Semaphore::new(1));
+
+        let permit = Arc::clone(&connections).try_acquire_owned().unwrap();
+
+        let requests = Arc::new(Semaphore::new(1));
+
+        let connection_task = async move {
+            let _permit = permit;
+
+            crate::http::serve_with_deadline(server, requests, Duration::from_millis(100)).await
+        };
+
+        assert_eq!(connections.available_permits(), 0);
+
+        let error = timeout(TEST_TIMEOUT, connection_task)
+            .await
+            .expect("Connection did not expire")
+            .expect_err("Idle connection should time out");
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "HTTP connection lifetime exceeded",);
+
+        assert_eq!(connections.available_permits(), 1);
+
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn alpn_prefers_http2_over_http1() {
+        let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
+
+        let connector = test_client_with_alpn(
+            trusted_roots(certificate),
+            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            vec![b"http/1.1".to_vec(), b"h2".to_vec()],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let server = server.unwrap();
+        let client = client.unwrap();
+
+        assert_eq!(server.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()),);
+
+        assert_eq!(client.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()),);
+    }
+
+    #[tokio::test]
+    async fn unsupported_alpn_is_rejected() {
+        let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
+
+        let connector = test_client_with_alpn(
+            trusted_roots(certificate),
+            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            vec![b"unsupported".to_vec()],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let error = server.expect_err("Unsupported ALPN must be rejected");
+
+        assert!(matches!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::NoApplicationProtocol)
+        ));
+
+        assert!(client.is_err());
     }
 }
