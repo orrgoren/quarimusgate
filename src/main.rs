@@ -1,3 +1,4 @@
+mod http;
 mod tls;
 
 use std::env;
@@ -7,7 +8,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Semaphore;
@@ -134,7 +134,7 @@ async fn handle_tls_connection(
     acceptor: TlsAcceptor,
     handshake_timeout: Duration,
 ) -> io::Result<()> {
-    let mut stream = timeout(handshake_timeout, acceptor.accept(stream)).await??;
+    let stream = timeout(handshake_timeout, acceptor.accept(stream)).await??;
 
     let connection = stream.get_ref().1;
 
@@ -150,9 +150,7 @@ async fn handle_tls_connection(
         connection.alpn_protocol().map(String::from_utf8_lossy),
     );
 
-    timeout(handshake_timeout, stream.shutdown()).await??;
-
-    Ok(())
+    http::serve(stream).await
 }
 
 #[cfg(test)]
