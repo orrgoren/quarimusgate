@@ -1243,4 +1243,115 @@ mod tests {
 
         drop(sender);
     }
+
+    #[tokio::test]
+    async fn http2_shutdown_drains_active_request() {
+        let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
+
+        let connector = test_client_with_alpn(
+            trusted_roots(certificate),
+            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            vec![b"h2".to_vec()],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let server = server.unwrap();
+        let client = client.unwrap();
+
+        let requests = Arc::new(Semaphore::new(1));
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let mut server_task = tokio::spawn(crate::http::serve_with_deadline(
+            server,
+            Arc::clone(&requests),
+            Duration::from_secs(30),
+            shutdown_rx,
+        ));
+
+        let (mut sender, connection) = timeout(
+            TEST_TIMEOUT,
+            http2::handshake::<_, _, ControlledBody>(TokioExecutor::new(), TokioIo::new(client)),
+        )
+        .await
+        .expect("HTTP/2 handshake timed out")
+        .unwrap();
+
+        let mut client_task = tokio::spawn(connection);
+
+        let scenario = async {
+            let (body_tx, body_rx) = mpsc::channel(1);
+
+            let request = Request::builder()
+                .method("POST")
+                .uri("https://localhost/")
+                .body(ControlledBody { receiver: body_rx })
+                .unwrap();
+
+            let response_future = sender.send_request(request);
+
+            tokio::pin!(response_future);
+
+            body_tx.send(Bytes::from_static(b"partial")).await.unwrap();
+
+            wait_for_available_permits(&requests, 0).await;
+
+            // Initiate shutdown while a request is active.
+            shutdown_tx.send_replace(true);
+
+            tokio::task::yield_now().await;
+
+            assert!(!server_task.is_finished());
+            assert_eq!(requests.available_permits(), 0);
+
+            // Complete the already-admitted request.
+            body_tx
+                .send(Bytes::from_static(b"remaining"))
+                .await
+                .unwrap();
+
+            drop(body_tx);
+
+            let response = response_future
+                .await
+                .expect("Active request failed during shutdown");
+
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+
+            assert_eq!(body, Bytes::from_static(b"QuarimusGate\n"),);
+
+            assert_eq!(requests.available_permits(), 1);
+        };
+
+        let scenario_result = timeout(TEST_TIMEOUT * 2, scenario).await;
+
+        if scenario_result.is_err() {
+            server_task.abort();
+            client_task.abort();
+
+            let _ = server_task.await;
+            let _ = client_task.await;
+
+            panic!("HTTP/2 shutdown scenario timed out");
+        }
+
+        let (server_result, client_result) = timeout(TEST_TIMEOUT, async {
+            tokio::join!(&mut server_task, &mut client_task,)
+        })
+        .await
+        .expect("HTTP/2 connection termination timed out");
+
+        server_result
+            .expect("Server task failed")
+            .expect("Server graceful shutdown failed");
+
+        client_result
+            .expect("Client task failed")
+            .expect("Client graceful shutdown failed");
+
+        drop(sender);
+    }
 }
