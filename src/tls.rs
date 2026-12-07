@@ -100,6 +100,12 @@ mod tests {
     use tokio::time::timeout;
     use tokio_rustls::TlsConnector;
 
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+    use hyper::client::conn::http2;
+    use hyper::{Request, StatusCode, Version};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
     use std::io;
     use std::time::Duration;
 
@@ -953,5 +959,94 @@ mod tests {
             .expect("TLS shutdown should complete successfully");
 
         drop(client);
+    }
+
+    #[tokio::test]
+    async fn hybrid_tls_serves_http2_request() {
+        let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
+
+        let connector = test_client_with_alpn(
+            trusted_roots(certificate),
+            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            vec![b"h2".to_vec()],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let server = server.unwrap();
+        let client = client.unwrap();
+
+        assert_eq!(client.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()),);
+
+        assert_eq!(
+            client
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519MLKEM768),
+        );
+
+        let requests = Arc::new(Semaphore::new(1));
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let server_task = tokio::spawn(crate::http::serve_with_deadline(
+            server,
+            Arc::clone(&requests),
+            TEST_TIMEOUT,
+            shutdown_rx,
+        ));
+
+        let (mut sender, connection) =
+            http2::handshake::<_, _, Full<Bytes>>(TokioExecutor::new(), TokioIo::new(client))
+                .await
+                .unwrap();
+
+        let client_task = tokio::spawn(connection);
+
+        let exchange = async {
+            let request = Request::builder()
+                .method("GET")
+                .uri("https://localhost/")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+
+            let response = sender
+                .send_request(request)
+                .await
+                .expect("HTTP/2 request failed");
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.version(), Version::HTTP_2);
+
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .expect("HTTP/2 response body failed")
+                .to_bytes();
+
+            assert_eq!(body, Bytes::from_static(b"QuarimusGate\n"),);
+
+            assert_eq!(requests.available_permits(), 1);
+        };
+
+        timeout(TEST_TIMEOUT, exchange)
+            .await
+            .expect("HTTP/2 exchange exceeded deadline");
+
+        assert!(!server_task.is_finished());
+        assert!(!client_task.is_finished());
+
+        // Explicit test teardown, not a graceful shutdown test.
+        server_task.abort();
+        client_task.abort();
+
+        assert!(server_task.await.unwrap_err().is_cancelled());
+        assert!(client_task.await.unwrap_err().is_cancelled());
+
+        drop(sender);
+        drop(shutdown_tx);
     }
 }
