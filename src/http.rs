@@ -23,6 +23,13 @@ const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REQUEST_BODY_SIZE: usize = 1024 * 1024;
 const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP2_INITIAL_STREAM_WINDOW_SIZE: u32 = 64 * 1024;
+const HTTP2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 256 * 1024;
+const HTTP2_MAX_FRAME_SIZE: u32 = 16 * 1024;
+const HTTP2_MAX_SEND_BUFFER_SIZE: usize = 64 * 1024;
+const HTTP2_HEADER_TABLE_SIZE: u32 = 4096;
+const HTTP2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
+const HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestBodyError {
@@ -84,8 +91,16 @@ async fn serve_connection(
     let result = if use_http2 {
         http2::Builder::new(TokioExecutor::new())
             .timer(TokioTimer::new())
+            .adaptive_window(false)
+            .initial_stream_window_size(HTTP2_INITIAL_STREAM_WINDOW_SIZE)
+            .initial_connection_window_size(HTTP2_INITIAL_CONNECTION_WINDOW_SIZE)
+            .max_frame_size(HTTP2_MAX_FRAME_SIZE)
             .max_concurrent_streams(HTTP2_MAX_CONCURRENT_STREAMS)
             .max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
+            .header_table_size(HTTP2_HEADER_TABLE_SIZE)
+            .max_send_buf_size(HTTP2_MAX_SEND_BUFFER_SIZE)
+            .max_pending_accept_reset_streams(HTTP2_MAX_PENDING_ACCEPT_RESET_STREAMS)
+            .max_local_error_reset_streams(HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS)
             .keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
             .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
             .serve_connection(io, service)
