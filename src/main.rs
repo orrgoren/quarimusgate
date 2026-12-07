@@ -1,5 +1,6 @@
 mod tls;
 
+use std::env;
 use std::error::Error;
 use std::io;
 use std::path::Path;
@@ -25,10 +26,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
 
-    let acceptor =
-        tls::create_acceptor(Path::new("certs/server.crt"), Path::new("certs/server.key"))?;
+    let policy = match env::var("QUARIMUSGATE_TLS_POLICY") {
+        Ok(value) => value.parse::<tls::TlsPolicy>()?,
+        Err(env::VarError::NotPresent) => tls::TlsPolicy::default(),
+        Err(error) => return Err(error.into()),
+    };
 
-    println!("TLS 1.3 configuration loaded");
+    let acceptor = tls::create_acceptor(
+        Path::new("certs/server.crt"),
+        Path::new("certs/server.key"),
+        policy,
+    )?;
+
+    println!("TLS 1.3 configuration loaded: policy={policy:?}");
 
     let listener = TcpListener::bind(LISTEN_ADDR).await?;
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
