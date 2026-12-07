@@ -1,10 +1,69 @@
-# Quarimus Gate
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)"
+      srcset="docs/images/logo-horizontal-dark.svg">
+    <source media="(prefers-color-scheme: light)"
+      srcset="docs/images/logo-horizontal-light.svg">
+    <img src="docs/images/logo-horizontal-light.svg"
+      alt="QuarimusGate" width="550">
+  </picture>
+</p>
 
-Lightweight, open-source post-quantum TLS gateway in Rust.
+<h3 align="center">
+  Open-source post-quantum API gateway
+</h3>
+
+<p align="center">
+  Secure tomorrow's traffic. Without rewriting today's applications.
+</p>
+
+<p align="center">
+  <a href="https://github.com/orrgoren/quarimusgate/actions/workflows/ci.yaml">
+    <img src="https://github.com/orrgoren/quarimusgate/actions/workflows/ci.yaml/badge.svg" alt="CI">
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License">
+  </a>
+  <img src="https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white" alt="Rust">
+  <img src="https://img.shields.io/badge/TLS-1.3-14265F" alt="TLS 1.3">
+  <img src="https://img.shields.io/badge/PQC-X25519MLKEM768-6426DC" alt="PQC">
+  <img src="https://img.shields.io/badge/Status-Active%20Development-orange" alt="Status">
+</p>
+
+<p align="center">
+  <a href="#quickstart">Quickstart</a> •
+  <a href="#configuration">Configuration</a> •
+  <a href="#security-and-development-status">Security</a>
+</p>
+
+---
 
 ## Mission
 
 Make post-quantum transport security a deployment desicion, and not an application development project.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    C[API Client]
+    G[QuarimusGate]
+    U[Existing API]
+
+    C -->|Hybrid TLS 1.3| G
+    G -->|HTTP/1.1| U
+
+    subgraph Gateway
+        G
+        P[Cryptographic Policy]
+        H[HTTP Processing]
+        R[Reverse Proxy]
+
+        G --- P
+        P --- H
+        H --- R
+    end
+```
 
 ## Quickstart
 
