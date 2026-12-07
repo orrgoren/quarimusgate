@@ -90,7 +90,7 @@ fn build_server_config(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::Semaphore;
+    use tokio::sync::{Semaphore, watch};
 
     use rcgen::generate_simple_self_signed;
     use rustls::crypto::SupportedKxGroup;
@@ -307,11 +307,13 @@ mod tests {
         let _client = TcpStream::connect(address).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
 
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let error = crate::handle_tls_connection(
             server,
             acceptor,
             Duration::from_millis(100),
             std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            shutdown_rx,
         )
         .await
         .expect_err("idle TLS handshake must time out");
@@ -336,11 +338,13 @@ mod tests {
             .await
             .unwrap();
 
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let error = crate::handle_tls_connection(
             server,
             acceptor,
             TEST_TIMEOUT,
             std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            shutdown_rx,
         )
         .await
         .expect_err("plaintext connection must be rejected");
@@ -709,8 +713,13 @@ mod tests {
 
         let requests = Arc::new(Semaphore::new(1));
 
-        let server_task =
-            crate::http::serve_with_deadline(server, Arc::clone(&requests), TEST_TIMEOUT);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = crate::http::serve_with_deadline(
+            server,
+            Arc::clone(&requests),
+            TEST_TIMEOUT,
+            shutdown_rx,
+        );
 
         let client_task = async {
             client
@@ -764,8 +773,13 @@ mod tests {
 
         let requests = Arc::new(Semaphore::new(1));
 
-        let server_task =
-            crate::http::serve_with_deadline(server, Arc::clone(&requests), TEST_TIMEOUT);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = crate::http::serve_with_deadline(
+            server,
+            Arc::clone(&requests),
+            TEST_TIMEOUT,
+            shutdown_rx,
+        );
 
         let client_task = async {
             client
@@ -828,7 +842,14 @@ mod tests {
         let connection_task = async move {
             let _permit = permit;
 
-            crate::http::serve_with_deadline(server, requests, Duration::from_millis(100)).await
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            crate::http::serve_with_deadline(
+                server,
+                requests,
+                Duration::from_millis(100),
+                shutdown_rx,
+            )
+            .await
         };
 
         assert_eq!(connections.available_permits(), 0);
@@ -888,5 +909,49 @@ mod tests {
         ));
 
         assert!(client.is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_incomplete_tls_handshake() {
+        let (acceptor, _) = test_server_with_policy(TlsPolicy::RequirePq);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let address = listener.local_addr().unwrap();
+
+        let client = TcpStream::connect(address).await.unwrap();
+
+        let (server, _) = listener.accept().await.unwrap();
+
+        let requests = Arc::new(Semaphore::new(1));
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let mut connection = Box::pin(crate::handle_tls_connection(
+            server,
+            acceptor,
+            Duration::from_secs(60),
+            requests,
+            shutdown_rx,
+        ));
+
+        std::future::poll_fn(|cx| {
+            use std::future::Future;
+            use std::task::Poll;
+
+            assert!(matches!(connection.as_mut().poll(cx), Poll::Pending,));
+
+            Poll::Ready(())
+        })
+        .await;
+
+        shutdown_tx.send_replace(true);
+
+        timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("Shutdown did not cancel TLS handshake")
+            .expect("TLS shutdown should complete successfully");
+
+        drop(client);
     }
 }

@@ -1,3 +1,5 @@
+use crate::wait_for_shutdown;
+
 use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
@@ -10,7 +12,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::net::TcpStream;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::timeout;
 use tokio_rustls::server::TlsStream;
 
@@ -56,16 +58,21 @@ impl RequestBodyError {
     }
 }
 
-pub async fn serve(stream: TlsStream<TcpStream>, requests: Arc<Semaphore>) -> io::Result<()> {
-    serve_with_deadline(stream, requests, HTTP_CONNECTION_MAX_LIFETIME).await
+pub async fn serve(
+    stream: TlsStream<TcpStream>,
+    requests: Arc<Semaphore>,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    serve_with_deadline(stream, requests, HTTP_CONNECTION_MAX_LIFETIME, shutdown).await
 }
 
 pub(crate) async fn serve_with_deadline(
     stream: TlsStream<TcpStream>,
     requests: Arc<Semaphore>,
     max_lifetime: Duration,
+    shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    timeout(max_lifetime, serve_connection(stream, requests))
+    timeout(max_lifetime, serve_connection(stream, requests, shutdown))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP connection lifetime exceeded"))?
 }
@@ -73,7 +80,12 @@ pub(crate) async fn serve_with_deadline(
 async fn serve_connection(
     stream: TlsStream<TcpStream>,
     requests: Arc<Semaphore>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+
     let use_http2 = match stream.get_ref().1.alpn_protocol() {
         Some(b"h2") => true,
         Some(b"http/1.1") | None => false,
@@ -86,10 +98,11 @@ async fn serve_connection(
     };
 
     let io = TokioIo::new(stream);
+
     let service = service_fn(move |request| handle_request(request, Arc::clone(&requests)));
 
     let result = if use_http2 {
-        http2::Builder::new(TokioExecutor::new())
+        let connection = http2::Builder::new(TokioExecutor::new())
             .timer(TokioTimer::new())
             .adaptive_window(false)
             .initial_stream_window_size(HTTP2_INITIAL_STREAM_WINDOW_SIZE)
@@ -103,16 +116,40 @@ async fn serve_connection(
             .max_local_error_reset_streams(HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS)
             .keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
             .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
-            .serve_connection(io, service)
-            .await
+            .serve_connection(io, service);
+
+        tokio::pin!(connection);
+
+        tokio::select! {
+            biased;
+
+            _ = wait_for_shutdown(&mut shutdown) => {
+                connection.as_mut().graceful_shutdown();
+                connection.await
+            }
+
+            result = connection.as_mut() => result,
+        }
     } else {
-        http1::Builder::new()
+        let connection = http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(HTTP1_HEADER_TIMEOUT)
             .max_buf_size(HTTP1_MAX_BUFFER_SIZE)
             .keep_alive(false)
-            .serve_connection(io, service)
-            .await
+            .serve_connection(io, service);
+
+        tokio::pin!(connection);
+
+        tokio::select! {
+            biased;
+
+            _ = wait_for_shutdown(&mut shutdown) => {
+                connection.as_mut().graceful_shutdown();
+                connection.await
+            }
+
+            result = connection.as_mut() => result,
+        }
     };
 
     result.map_err(io::Error::other)

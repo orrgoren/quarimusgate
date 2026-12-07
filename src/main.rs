@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsAcceptor;
@@ -42,8 +42,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("TLS 1.3 configuration loaded: policy={policy:?}");
 
     let listener = TcpListener::bind(LISTEN_ADDR).await?;
+
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let requests = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
     let mut tasks = JoinSet::new();
 
     println!("QuarimusGate listening on {}", listener.local_addr()?);
@@ -93,6 +97,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
                 let acceptor = acceptor.clone();
                 let requests = Arc::clone(&requests);
+                let shutdown = shutdown_rx.clone();
 
                 tasks.spawn(async move {
                     let _permit = permit;
@@ -102,6 +107,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         acceptor,
                         CONNECTION_TIMEOUT,
                         requests,
+                        shutdown,
                     )
                     .await
                     {
@@ -114,6 +120,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     drop(listener);
 
+    shutdown_tx.send_replace(true);
+
     println!("Draining active connections...");
 
     drain_connections(&mut tasks, SHUTDOWN_TIMEOUT).await;
@@ -121,6 +129,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("QuarimusGate stopped.");
 
     Ok(())
+}
+
+pub(crate) async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|value| *value).await;
 }
 
 async fn drain_connections(tasks: &mut JoinSet<()>, shutdown_timeout: Duration) {
@@ -143,8 +155,22 @@ async fn handle_tls_connection(
     acceptor: TlsAcceptor,
     handshake_timeout: Duration,
     requests: Arc<Semaphore>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let stream = timeout(handshake_timeout, acceptor.accept(stream)).await??;
+    let stream = tokio::select! {
+        biased;
+
+        _ = wait_for_shutdown(&mut shutdown) => {
+            return Ok(());
+        }
+
+        result = timeout(
+            handshake_timeout,
+            acceptor.accept(stream),
+        ) => {
+            result??
+        }
+    };
 
     let connection = stream.get_ref().1;
 
@@ -160,7 +186,7 @@ async fn handle_tls_connection(
         connection.alpn_protocol().map(String::from_utf8_lossy),
     );
 
-    http::serve(stream, requests).await
+    http::serve(stream, requests, shutdown).await
 }
 
 #[cfg(test)]
