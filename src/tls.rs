@@ -89,6 +89,11 @@ fn build_server_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::{Semaphore, watch};
 
@@ -97,17 +102,15 @@ mod tests {
     use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
     use rustls::{ClientConfig, NamedGroup, RootCertStore};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc;
     use tokio::time::timeout;
     use tokio_rustls::TlsConnector;
 
     use http_body_util::{BodyExt, Full};
-    use hyper::body::Bytes;
+    use hyper::body::{Body, Bytes, Frame};
     use hyper::client::conn::http2;
     use hyper::{Request, StatusCode, Version};
     use hyper_util::rt::{TokioExecutor, TokioIo};
-
-    use std::io;
-    use std::time::Duration;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -190,6 +193,40 @@ mod tests {
         })
         .await
         .expect("TLS handshake exceeded test deadline")
+    }
+
+    struct ControlledBody {
+        receiver: mpsc::Receiver<Bytes>,
+    }
+
+    impl Body for ControlledBody {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            match self.get_mut().receiver.poll_recv(cx) {
+                Poll::Ready(Some(data)) => Poll::Ready(Some(Ok(Frame::data(data)))),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    async fn wait_for_available_permits(semaphore: &Semaphore, expected: usize) {
+        timeout(TEST_TIMEOUT, async {
+            loop {
+                if semaphore.available_permits() == expected {
+                    break;
+                }
+
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("Semaphore did not reach expected capacity");
     }
 
     #[tokio::test]
@@ -1048,5 +1085,162 @@ mod tests {
 
         drop(sender);
         drop(shutdown_tx);
+    }
+
+    #[tokio::test]
+    async fn http2_multiplexing_enforces_request_budget() {
+        let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
+
+        let connector = test_client_with_alpn(
+            trusted_roots(certificate),
+            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            vec![b"h2".to_vec()],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let server = server.unwrap();
+        let client = client.unwrap();
+
+        assert_eq!(client.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()),);
+
+        assert_eq!(
+            client
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519MLKEM768),
+        );
+
+        let requests = Arc::new(Semaphore::new(1));
+
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let server_task = tokio::spawn(crate::http::serve_with_deadline(
+            server,
+            Arc::clone(&requests),
+            TEST_TIMEOUT * 2,
+            shutdown_rx,
+        ));
+
+        let (mut sender, connection) = timeout(
+            TEST_TIMEOUT,
+            http2::handshake::<_, _, ControlledBody>(TokioExecutor::new(), TokioIo::new(client)),
+        )
+        .await
+        .expect("HTTP/2 handshake timed out")
+        .unwrap();
+
+        let client_task = tokio::spawn(connection);
+
+        let scenario = async {
+            // Stream A: incomplete request body.
+            let (body_tx, body_rx) = mpsc::channel(1);
+
+            let first_request = Request::builder()
+                .method("POST")
+                .uri("https://localhost/")
+                .body(ControlledBody { receiver: body_rx })
+                .unwrap();
+
+            let mut first_sender = sender.clone();
+
+            let first_task =
+                tokio::spawn(async move { first_sender.send_request(first_request).await });
+
+            body_tx.send(Bytes::from_static(b"partial")).await.unwrap();
+
+            // Wait until Stream A holds the only permit.
+            wait_for_available_permits(&requests, 0).await;
+
+            // Stream B: concurrent request.
+            let (second_tx, second_rx) = mpsc::channel(1);
+            drop(second_tx);
+
+            let second_request = Request::builder()
+                .method("GET")
+                .uri("https://localhost/")
+                .body(ControlledBody {
+                    receiver: second_rx,
+                })
+                .unwrap();
+
+            let rejected = sender
+                .send_request(second_request)
+                .await
+                .expect("Second request failed");
+
+            assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE,);
+
+            assert_eq!(rejected.version(), Version::HTTP_2);
+
+            let rejected_body = rejected.into_body().collect().await.unwrap().to_bytes();
+
+            assert_eq!(rejected_body, Bytes::from_static(b"Service unavailable\n"),);
+
+            assert_eq!(requests.available_permits(), 0);
+
+            // Complete Stream A.
+            drop(body_tx);
+
+            let first_response = first_task
+                .await
+                .expect("First request task failed")
+                .expect("First HTTP/2 request failed");
+
+            assert_eq!(first_response.status(), StatusCode::OK,);
+
+            let first_body = first_response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+
+            assert_eq!(first_body, Bytes::from_static(b"QuarimusGate\n"),);
+
+            wait_for_available_permits(&requests, 1).await;
+
+            // Stream C: admission after recovery.
+            let (third_tx, third_rx) = mpsc::channel(1);
+            drop(third_tx);
+
+            let third_request = Request::builder()
+                .method("GET")
+                .uri("https://localhost/")
+                .body(ControlledBody { receiver: third_rx })
+                .unwrap();
+
+            let recovered = sender
+                .send_request(third_request)
+                .await
+                .expect("Recovery request failed");
+
+            assert_eq!(recovered.status(), StatusCode::OK);
+            assert_eq!(recovered.version(), Version::HTTP_2);
+
+            let recovered_body = recovered.into_body().collect().await.unwrap().to_bytes();
+
+            assert_eq!(recovered_body, Bytes::from_static(b"QuarimusGate\n"),);
+
+            assert_eq!(requests.available_permits(), 1);
+        };
+
+        timeout(TEST_TIMEOUT, scenario)
+            .await
+            .expect("Multiplexing scenario exceeded deadline");
+
+        assert!(!server_task.is_finished());
+        assert!(!client_task.is_finished());
+
+        // Explicit test teardown.
+        server_task.abort();
+        client_task.abort();
+
+        assert!(server_task.await.unwrap_err().is_cancelled());
+        assert!(client_task.await.unwrap_err().is_cancelled());
+
+        drop(sender);
     }
 }
