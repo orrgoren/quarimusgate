@@ -34,6 +34,25 @@ const HTTP2_HEADER_TABLE_SIZE: u32 = 4096;
 const HTTP2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
 const HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 128;
 
+macro_rules! serve_until_shutdown {
+    ($connection:expr, $shutdown:expr) => {{
+        let connection = $connection;
+
+        tokio::pin!(connection);
+
+        tokio::select! {
+            biased;
+
+            _ = wait_for_shutdown($shutdown) => {
+                connection.as_mut().graceful_shutdown();
+                connection.await
+            }
+
+            result = connection.as_mut() => result,
+        }
+    }};
+}
+
 pub async fn serve(
     stream: TlsStream<TcpStream>,
     requests: Arc<Semaphore>,
@@ -109,18 +128,7 @@ async fn serve_connection(
             .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
             .serve_connection(io, service);
 
-        tokio::pin!(connection);
-
-        tokio::select! {
-            biased;
-
-            _ = wait_for_shutdown(&mut shutdown) => {
-                connection.as_mut().graceful_shutdown();
-                connection.await
-            }
-
-            result = connection.as_mut() => result,
-        }
+        serve_until_shutdown!(connection, &mut shutdown)
     } else {
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
@@ -129,18 +137,7 @@ async fn serve_connection(
             .keep_alive(false)
             .serve_connection(io, service);
 
-        tokio::pin!(connection);
-
-        tokio::select! {
-            biased;
-
-            _ = wait_for_shutdown(&mut shutdown) => {
-                connection.as_mut().graceful_shutdown();
-                connection.await
-            }
-
-            result = connection.as_mut() => result,
-        }
+        serve_until_shutdown!(connection, &mut shutdown)
     };
 
     result.map_err(io::Error::other)
