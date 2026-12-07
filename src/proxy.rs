@@ -246,8 +246,14 @@ fn sanitize_headers(headers: &mut HeaderMap) -> Result<(), ProxyError> {
         let value = value.to_str().map_err(|_| ProxyError::InvalidRequest)?;
 
         for token in value.split(',') {
-            let name = HeaderName::from_bytes(token.trim().as_bytes())
-                .map_err(|_| ProxyError::InvalidRequest)?;
+            let token = token.trim_matches([' ', '\t']);
+
+            if token.is_empty() {
+                continue;
+            }
+
+            let name =
+                HeaderName::from_bytes(token.as_bytes()).map_err(|_| ProxyError::InvalidRequest)?;
 
             nominated_headers.push(name);
         }
@@ -431,5 +437,168 @@ mod tests {
         })
         .await
         .expect("Upstream exchange exceeded test deadline");
+    }
+
+    #[test]
+    fn standard_hop_by_hop_headers_are_removed() {
+        let mut headers = HeaderMap::new();
+
+        let names = [
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "upgrade",
+        ];
+
+        for name in names {
+            headers.insert(name, HeaderValue::from_static("test"));
+        }
+
+        sanitize_headers(&mut headers).unwrap();
+
+        for name in names {
+            assert!(
+                !headers.contains_key(name),
+                "Hop-by-hop header survived: {name}",
+            );
+        }
+    }
+
+    #[test]
+    fn end_to_end_headers_are_preserved() {
+        let mut headers = HeaderMap::new();
+
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer test-token"),
+        );
+
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+
+        headers.insert("x-request-id", HeaderValue::from_static("request-123"));
+
+        let expected = headers.clone();
+
+        sanitize_headers(&mut headers).unwrap();
+
+        assert_eq!(headers, expected);
+    }
+
+    #[test]
+    fn connection_nominated_headers_are_removed() {
+        let mut headers = HeaderMap::new();
+
+        headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("x-internal, x-debug"),
+        );
+
+        headers.insert("x-internal", HeaderValue::from_static("internal-value"));
+
+        headers.insert("x-debug", HeaderValue::from_static("debug-value"));
+
+        headers.insert("x-request-id", HeaderValue::from_static("request-123"));
+
+        sanitize_headers(&mut headers).unwrap();
+
+        assert!(!headers.contains_key(header::CONNECTION));
+        assert!(!headers.contains_key("x-internal"));
+        assert!(!headers.contains_key("x-debug"));
+
+        assert_eq!(headers.get("x-request-id").unwrap(), "request-123",);
+    }
+
+    #[test]
+    fn multiple_connection_values_are_processed() {
+        let mut headers = HeaderMap::new();
+
+        headers.append(header::CONNECTION, HeaderValue::from_static("x-first"));
+
+        headers.append(
+            header::CONNECTION,
+            HeaderValue::from_static("x-second, x-third"),
+        );
+
+        for name in ["x-first", "x-second", "x-third"] {
+            headers.append(name, HeaderValue::from_static("first"));
+
+            headers.append(name, HeaderValue::from_static("second"));
+        }
+
+        sanitize_headers(&mut headers).unwrap();
+
+        assert!(headers.is_empty());
+    }
+
+    #[test]
+    fn connection_tokens_are_case_insensitive() {
+        let mut headers = HeaderMap::new();
+
+        headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("X-Internal,\tX-DeBuG , KEEP-ALIVE"),
+        );
+
+        headers.insert("x-internal", HeaderValue::from_static("internal"));
+
+        headers.insert("x-debug", HeaderValue::from_static("debug"));
+
+        headers.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+
+        sanitize_headers(&mut headers).unwrap();
+
+        assert!(headers.is_empty());
+    }
+
+    #[test]
+    fn empty_connection_list_elements_are_ignored() {
+        let mut headers = HeaderMap::new();
+
+        headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static(", x-internal, , x-debug,"),
+        );
+
+        headers.insert("x-internal", HeaderValue::from_static("internal"));
+
+        headers.insert("x-debug", HeaderValue::from_static("debug"));
+
+        sanitize_headers(&mut headers).unwrap();
+
+        assert!(headers.is_empty());
+    }
+
+    #[test]
+    fn malformed_connection_tokens_are_rejected() {
+        for value in [
+            "x-valid, invalid header",
+            "x-valid, invalid:name",
+            "x-valid, \"quoted\"",
+            "x-valid, invalid=value",
+        ] {
+            let mut headers = HeaderMap::new();
+
+            headers.insert(header::CONNECTION, HeaderValue::from_str(value).unwrap());
+
+            headers.insert("x-valid", HeaderValue::from_static("test"));
+
+            let original = headers.clone();
+
+            assert_eq!(
+                sanitize_headers(&mut headers),
+                Err(ProxyError::InvalidRequest),
+                "Unexpectedly accepted {value}",
+            );
+
+            assert_eq!(headers, original, "Headers partially modified for {value}",);
+        }
     }
 }
