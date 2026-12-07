@@ -89,6 +89,8 @@ fn build_server_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{TestUpstream, UPSTREAM_RESPONSE};
+
     use std::io;
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -342,6 +344,7 @@ mod tests {
 
     #[tokio::test]
     async fn idle_tls_handshake_times_out() {
+        let test_upstream = TestUpstream::start().await;
         let (acceptor, _) = test_server();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -357,15 +360,19 @@ mod tests {
             Duration::from_millis(100),
             std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             shutdown_rx,
+            test_upstream.upstream(),
         )
         .await
         .expect_err("idle TLS handshake must time out");
 
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
+        assert_eq!(test_upstream.request_count(), 0);
     }
 
     #[tokio::test]
     async fn plaintext_connection_is_rejected() {
+        let test_upstream = TestUpstream::start().await;
         use tokio::io::AsyncWriteExt;
 
         let (acceptor, _) = test_server();
@@ -388,6 +395,7 @@ mod tests {
             TEST_TIMEOUT,
             std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             shutdown_rx,
+            test_upstream.upstream(),
         )
         .await
         .expect_err("plaintext connection must be rejected");
@@ -400,6 +408,8 @@ mod tests {
                 .and_then(|e| e.downcast_ref::<rustls::Error>())
                 .is_some()
         );
+
+        assert_eq!(test_upstream.request_count(), 0);
     }
 
     #[tokio::test]
@@ -727,6 +737,7 @@ mod tests {
 
     #[tokio::test]
     async fn hybrid_tls_serves_http1_request() {
+        let test_upstream = TestUpstream::start().await;
         let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
 
         let connector = test_client_with_alpn(
@@ -762,6 +773,7 @@ mod tests {
             Arc::clone(&requests),
             TEST_TIMEOUT,
             shutdown_rx,
+            test_upstream.upstream(),
         );
 
         let client_task = async {
@@ -795,12 +807,18 @@ mod tests {
         let response = String::from_utf8(response).unwrap();
 
         assert!(response.starts_with("HTTP/1.1 200 "));
-        assert!(response.ends_with("\r\n\r\nQuarimusGate\n"));
-        assert_eq!(requests.available_permits(), 1);
+        let (_, response_body) = response
+            .split_once("\r\n\r\n")
+            .expect("Missing HTTP response header boundary");
+
+        assert_eq!(response_body.as_bytes(), UPSTREAM_RESPONSE,);
+
+        assert_eq!(test_upstream.request_count(), 1);
     }
 
     #[tokio::test]
     async fn hybrid_tls_rejects_oversized_http1_body() {
+        let test_upstream = TestUpstream::start().await;
         let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
 
         let connector = test_client_with_alpn(
@@ -822,6 +840,7 @@ mod tests {
             Arc::clone(&requests),
             TEST_TIMEOUT,
             shutdown_rx,
+            test_upstream.upstream(),
         );
 
         let client_task = async {
@@ -857,10 +876,12 @@ mod tests {
 
         assert!(response.starts_with("HTTP/1.1 413 "));
         assert_eq!(requests.available_permits(), 1);
+        assert_eq!(test_upstream.request_count(), 0);
     }
 
     #[tokio::test]
     async fn idle_http2_connection_expires_and_releases_permit() {
+        let test_upstream = TestUpstream::start().await;
         let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
 
         let connector = test_client_with_alpn(
@@ -882,15 +903,19 @@ mod tests {
 
         let requests = Arc::new(Semaphore::new(1));
 
+        let upstream = test_upstream.upstream();
+
         let connection_task = async move {
             let _permit = permit;
 
             let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
             crate::http::serve_with_deadline(
                 server,
                 requests,
                 Duration::from_millis(100),
                 shutdown_rx,
+                upstream,
             )
             .await
         };
@@ -906,6 +931,7 @@ mod tests {
         assert_eq!(error.to_string(), "HTTP connection lifetime exceeded",);
 
         assert_eq!(connections.available_permits(), 1);
+        assert_eq!(test_upstream.request_count(), 0);
 
         drop(client);
     }
@@ -956,6 +982,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_cancels_incomplete_tls_handshake() {
+        let test_upstream = TestUpstream::start().await;
         let (acceptor, _) = test_server_with_policy(TlsPolicy::RequirePq);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -976,6 +1003,7 @@ mod tests {
             Duration::from_secs(60),
             requests,
             shutdown_rx,
+            test_upstream.upstream(),
         ));
 
         std::future::poll_fn(|cx| {
@@ -995,11 +1023,14 @@ mod tests {
             .expect("Shutdown did not cancel TLS handshake")
             .expect("TLS shutdown should complete successfully");
 
+        assert_eq!(test_upstream.request_count(), 0);
+
         drop(client);
     }
 
     #[tokio::test]
     async fn hybrid_tls_serves_http2_request() {
+        let test_upstream = TestUpstream::start().await;
         let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
 
         let connector = test_client_with_alpn(
@@ -1033,6 +1064,7 @@ mod tests {
             Arc::clone(&requests),
             TEST_TIMEOUT,
             shutdown_rx,
+            test_upstream.upstream(),
         ));
 
         let (mut sender, connection) =
@@ -1064,7 +1096,7 @@ mod tests {
                 .expect("HTTP/2 response body failed")
                 .to_bytes();
 
-            assert_eq!(body, Bytes::from_static(b"QuarimusGate\n"),);
+            assert_eq!(body, Bytes::from_static(UPSTREAM_RESPONSE));
 
             assert_eq!(requests.available_permits(), 1);
         };
@@ -1082,6 +1114,7 @@ mod tests {
 
         assert!(server_task.await.unwrap_err().is_cancelled());
         assert!(client_task.await.unwrap_err().is_cancelled());
+        assert_eq!(test_upstream.request_count(), 1);
 
         drop(sender);
         drop(shutdown_tx);
@@ -1089,6 +1122,7 @@ mod tests {
 
     #[tokio::test]
     async fn http2_multiplexing_enforces_request_budget() {
+        let test_upstream = TestUpstream::start().await;
         let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
 
         let connector = test_client_with_alpn(
@@ -1122,6 +1156,7 @@ mod tests {
             Arc::clone(&requests),
             TEST_TIMEOUT * 2,
             shutdown_rx,
+            test_upstream.upstream(),
         ));
 
         let (mut sender, connection) = timeout(
@@ -1198,7 +1233,7 @@ mod tests {
                 .unwrap()
                 .to_bytes();
 
-            assert_eq!(first_body, Bytes::from_static(b"QuarimusGate\n"),);
+            assert_eq!(first_body, Bytes::from_static(UPSTREAM_RESPONSE));
 
             wait_for_available_permits(&requests, 1).await;
 
@@ -1222,7 +1257,7 @@ mod tests {
 
             let recovered_body = recovered.into_body().collect().await.unwrap().to_bytes();
 
-            assert_eq!(recovered_body, Bytes::from_static(b"QuarimusGate\n"),);
+            assert_eq!(recovered_body, Bytes::from_static(UPSTREAM_RESPONSE));
 
             assert_eq!(requests.available_permits(), 1);
         };
@@ -1240,12 +1275,14 @@ mod tests {
 
         assert!(server_task.await.unwrap_err().is_cancelled());
         assert!(client_task.await.unwrap_err().is_cancelled());
+        assert_eq!(test_upstream.request_count(), 2);
 
         drop(sender);
     }
 
     #[tokio::test]
     async fn http2_shutdown_drains_active_request() {
+        let test_upstream = TestUpstream::start().await;
         let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
 
         let connector = test_client_with_alpn(
@@ -1268,6 +1305,7 @@ mod tests {
             Arc::clone(&requests),
             Duration::from_secs(30),
             shutdown_rx,
+            test_upstream.upstream(),
         ));
 
         let (mut sender, connection) = timeout(
@@ -1321,7 +1359,7 @@ mod tests {
 
             let body = response.into_body().collect().await.unwrap().to_bytes();
 
-            assert_eq!(body, Bytes::from_static(b"QuarimusGate\n"),);
+            assert_eq!(body, Bytes::from_static(UPSTREAM_RESPONSE));
 
             assert_eq!(requests.available_permits(), 1);
         };
@@ -1351,6 +1389,8 @@ mod tests {
         client_result
             .expect("Client task failed")
             .expect("Client graceful shutdown failed");
+
+        assert_eq!(test_upstream.request_count(), 1);
 
         drop(sender);
     }

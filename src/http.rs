@@ -1,3 +1,4 @@
+use crate::proxy::Upstream;
 use crate::wait_for_shutdown;
 
 use std::convert::Infallible;
@@ -5,7 +6,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::Full;
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
@@ -33,37 +34,20 @@ const HTTP2_HEADER_TABLE_SIZE: u32 = 4096;
 const HTTP2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
 const HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 128;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RequestBodyError {
-    TooLarge,
-    Timeout,
-    InvalidBody,
-}
-
-impl RequestBodyError {
-    fn status_code(self) -> StatusCode {
-        match self {
-            Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::Timeout => StatusCode::REQUEST_TIMEOUT,
-            Self::InvalidBody => StatusCode::BAD_REQUEST,
-        }
-    }
-
-    fn message(self) -> &'static [u8] {
-        match self {
-            Self::TooLarge => b"Request body too large\n",
-            Self::Timeout => b"Request body timeout\n",
-            Self::InvalidBody => b"Invalid request body\n",
-        }
-    }
-}
-
 pub async fn serve(
     stream: TlsStream<TcpStream>,
     requests: Arc<Semaphore>,
     shutdown: watch::Receiver<bool>,
+    upstream: Arc<Upstream>,
 ) -> io::Result<()> {
-    serve_with_deadline(stream, requests, HTTP_CONNECTION_MAX_LIFETIME, shutdown).await
+    serve_with_deadline(
+        stream,
+        requests,
+        HTTP_CONNECTION_MAX_LIFETIME,
+        shutdown,
+        upstream,
+    )
+    .await
 }
 
 pub(crate) async fn serve_with_deadline(
@@ -71,16 +55,21 @@ pub(crate) async fn serve_with_deadline(
     requests: Arc<Semaphore>,
     max_lifetime: Duration,
     shutdown: watch::Receiver<bool>,
+    upstream: Arc<Upstream>,
 ) -> io::Result<()> {
-    timeout(max_lifetime, serve_connection(stream, requests, shutdown))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP connection lifetime exceeded"))?
+    timeout(
+        max_lifetime,
+        serve_connection(stream, requests, shutdown, upstream),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP connection lifetime exceeded"))?
 }
 
 async fn serve_connection(
     stream: TlsStream<TcpStream>,
     requests: Arc<Semaphore>,
     mut shutdown: watch::Receiver<bool>,
+    upstream: Arc<Upstream>,
 ) -> io::Result<()> {
     if *shutdown.borrow() {
         return Ok(());
@@ -99,7 +88,9 @@ async fn serve_connection(
 
     let io = TokioIo::new(stream);
 
-    let service = service_fn(move |request| handle_request(request, Arc::clone(&requests)));
+    let service = service_fn(move |request| {
+        handle_request(request, Arc::clone(&requests), Arc::clone(&upstream))
+    });
 
     let result = if use_http2 {
         let connection = http2::Builder::new(TokioExecutor::new())
@@ -155,74 +146,53 @@ async fn serve_connection(
     result.map_err(io::Error::other)
 }
 
-async fn validate_body<B>(
-    body: B,
-    max_size: usize,
-    read_timeout: Duration,
-) -> Result<(), RequestBodyError>
-where
-    B: Body<Data = Bytes> + Unpin,
-    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    if body.size_hint().lower() > max_size as u64 {
-        return Err(RequestBodyError::TooLarge);
-    }
-
-    let mut body = Limited::new(body, max_size);
-
-    let read_body = async {
-        while let Some(frame) = body.frame().await {
-            match frame {
-                Ok(_) => {}
-                Err(error) => {
-                    if error.is::<LengthLimitError>() {
-                        return Err(RequestBodyError::TooLarge);
-                    }
-
-                    return Err(RequestBodyError::InvalidBody);
-                }
-            }
-        }
-
-        Ok(())
-    };
-
-    timeout(read_timeout, read_body)
-        .await
-        .map_err(|_| RequestBodyError::Timeout)?
-}
-
 async fn handle_request(
     request: Request<Incoming>,
     requests: Arc<Semaphore>,
+    upstream: Arc<Upstream>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
-    Ok(process_request(
-        request.into_body(),
+    process_request(
+        request,
         requests,
+        upstream,
         MAX_REQUEST_BODY_SIZE,
         REQUEST_BODY_TIMEOUT,
     )
-    .await)
+    .await
 }
 
 async fn process_request<B>(
-    body: B,
+    request: Request<B>,
     requests: Arc<Semaphore>,
-    max_body_size: usize,
-    body_timeout: Duration,
-) -> Response<Full<Bytes>>
+    upstream: Arc<Upstream>,
+    max_request_size: usize,
+    request_timeout: Duration,
+) -> Result<Response<Full<Bytes>>, Infallible>
 where
-    B: Body<Data = Bytes> + Unpin,
+    B: Body<Data = Bytes>,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let Ok(_permit) = requests.try_acquire_owned() else {
-        return text_response(StatusCode::SERVICE_UNAVAILABLE, b"Service unavailable\n");
+        return Ok(text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            b"Service unavailable\n",
+        ));
     };
 
-    match validate_body(body, max_body_size, body_timeout).await {
-        Ok(()) => text_response(StatusCode::OK, b"QuarimusGate\n"),
-        Err(error) => text_response(error.status_code(), error.message()),
-    }
+    let response = match upstream
+        .forward(request, max_request_size, request_timeout)
+        .await
+    {
+        Ok(response) => response,
+
+        Err(error) => {
+            eprintln!("Proxy request failed: {error:?}");
+
+            text_response(error.status_code(), b"Gateway request failed\n")
+        }
+    };
+
+    Ok(response)
 }
 
 fn text_response(status: StatusCode, message: &'static [u8]) -> Response<Full<Bytes>> {
@@ -241,6 +211,9 @@ fn text_response(status: StatusCode, message: &'static [u8]) -> Response<Full<By
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::{ProxyError, collect_request_body};
+    use crate::test_support::TestUpstream;
+
     use std::collections::VecDeque;
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -284,21 +257,32 @@ mod tests {
     async fn empty_request_body_is_accepted() {
         let body = Full::new(Bytes::new());
 
-        assert_eq!(validate_body(body, 1024, TEST_TIMEOUT).await, Ok(()),);
+        assert_eq!(
+            collect_request_body(body, 1024, TEST_TIMEOUT).await,
+            Ok(Bytes::new()),
+        );
     }
 
     #[tokio::test]
     async fn request_body_under_limit_is_accepted() {
-        let body = Full::new(Bytes::from_static(b"hello"));
+        let payload = Bytes::from_static(b"hello");
+        let body = Full::new(payload.clone());
 
-        assert_eq!(validate_body(body, 1024, TEST_TIMEOUT).await, Ok(()),);
+        assert_eq!(
+            collect_request_body(body, 1024, TEST_TIMEOUT).await,
+            Ok(payload),
+        );
     }
 
     #[tokio::test]
     async fn request_body_at_exact_limit_is_accepted() {
-        let body = Full::new(Bytes::from(vec![0; 1024]));
+        let payload = Bytes::from(vec![0u8; 1024]);
+        let body = Full::new(payload.clone());
 
-        assert_eq!(validate_body(body, 1024, TEST_TIMEOUT).await, Ok(()),);
+        assert_eq!(
+            collect_request_body(body, 1024, TEST_TIMEOUT).await,
+            Ok(payload),
+        );
     }
 
     #[tokio::test]
@@ -306,40 +290,43 @@ mod tests {
         let body = Full::new(Bytes::from(vec![0; 1025]));
 
         assert_eq!(
-            validate_body(body, 1024, TEST_TIMEOUT).await,
-            Err(RequestBodyError::TooLarge),
+            collect_request_body(body, 1024, TEST_TIMEOUT).await,
+            Err(ProxyError::RequestTooLarge),
         );
     }
 
     #[test]
     fn request_body_errors_map_to_http_status_codes() {
         assert_eq!(
-            RequestBodyError::TooLarge.status_code(),
+            ProxyError::RequestTooLarge.status_code(),
             StatusCode::PAYLOAD_TOO_LARGE,
         );
 
         assert_eq!(
-            RequestBodyError::Timeout.status_code(),
+            ProxyError::RequestTimeout.status_code(),
             StatusCode::REQUEST_TIMEOUT,
         );
 
         assert_eq!(
-            RequestBodyError::InvalidBody.status_code(),
+            ProxyError::InvalidRequest.status_code(),
             StatusCode::BAD_REQUEST,
         );
     }
 
     #[tokio::test]
     async fn request_is_admitted_when_capacity_is_available() {
+        let test_upstream = TestUpstream::start().await;
         let requests = Arc::new(Semaphore::new(1));
 
         let response = process_request(
-            Full::new(Bytes::new()),
+            Request::new(Full::new(Bytes::new())),
             Arc::clone(&requests),
-            1024,
-            TEST_TIMEOUT,
+            test_upstream.upstream(),
+            MAX_REQUEST_BODY_SIZE,
+            REQUEST_BODY_TIMEOUT,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(requests.available_permits(), 1);
@@ -347,17 +334,20 @@ mod tests {
 
     #[tokio::test]
     async fn request_is_rejected_when_capacity_is_exhausted() {
+        let test_upstream = TestUpstream::start().await;
         let requests = Arc::new(Semaphore::new(1));
 
         let permit = Arc::clone(&requests).try_acquire_owned().unwrap();
 
         let response = process_request(
-            Full::new(Bytes::new()),
+            Request::new(Full::new(Bytes::new())),
             Arc::clone(&requests),
-            1024,
-            TEST_TIMEOUT,
+            test_upstream.upstream(),
+            MAX_REQUEST_BODY_SIZE,
+            REQUEST_BODY_TIMEOUT,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE,);
 
@@ -370,29 +360,34 @@ mod tests {
 
     #[tokio::test]
     async fn request_is_admitted_after_capacity_recovers() {
+        let test_upstream = TestUpstream::start().await;
         let requests = Arc::new(Semaphore::new(1));
 
         let permit = Arc::clone(&requests).try_acquire_owned().unwrap();
 
         let rejected = process_request(
-            Full::new(Bytes::new()),
+            Request::new(Full::new(Bytes::new())),
             Arc::clone(&requests),
-            1024,
-            TEST_TIMEOUT,
+            test_upstream.upstream(),
+            MAX_REQUEST_BODY_SIZE,
+            REQUEST_BODY_TIMEOUT,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE,);
 
         drop(permit);
 
         let accepted = process_request(
-            Full::new(Bytes::new()),
+            Request::new(Full::new(Bytes::new())),
             Arc::clone(&requests),
-            1024,
-            TEST_TIMEOUT,
+            test_upstream.upstream(),
+            MAX_REQUEST_BODY_SIZE,
+            REQUEST_BODY_TIMEOUT,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(accepted.status(), StatusCode::OK);
         assert_eq!(requests.available_permits(), 1);
@@ -400,19 +395,46 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_request_releases_admission_permit() {
+        let test_upstream = TestUpstream::start().await;
         let requests = Arc::new(Semaphore::new(1));
 
+        let max_size = 1024;
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .body(Full::new(Bytes::from(vec![0u8; max_size + 1])))
+            .unwrap();
+
         let response = process_request(
-            Full::new(Bytes::from(vec![0; 1025])),
+            request,
             Arc::clone(&requests),
-            1024,
+            test_upstream.upstream(),
+            max_size,
             TEST_TIMEOUT,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE,);
 
         assert_eq!(requests.available_permits(), 1);
+        assert_eq!(test_upstream.request_count(), 0);
+
+        // Verify that a subsequent valid request succeeds.
+        let response = process_request(
+            Request::new(Full::new(Bytes::new())),
+            Arc::clone(&requests),
+            test_upstream.upstream(),
+            max_size,
+            TEST_TIMEOUT,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(requests.available_permits(), 1);
+        assert_eq!(test_upstream.request_count(), 1);
     }
 
     #[tokio::test]
@@ -425,7 +447,10 @@ mod tests {
             stall: false,
         };
 
-        assert_eq!(validate_body(body, 1024, TEST_TIMEOUT).await, Ok(()),);
+        assert_eq!(
+            collect_request_body(body, 1024, TEST_TIMEOUT).await,
+            Ok(Bytes::from(vec![0u8; 1024]))
+        );
     }
 
     #[tokio::test]
@@ -440,8 +465,8 @@ mod tests {
         };
 
         assert_eq!(
-            validate_body(body, 1024, TEST_TIMEOUT).await,
-            Err(RequestBodyError::TooLarge),
+            collect_request_body(body, 1024, TEST_TIMEOUT).await,
+            Err(ProxyError::RequestTooLarge),
         );
     }
 
@@ -459,8 +484,8 @@ mod tests {
         };
 
         assert_eq!(
-            validate_body(body, 1024, TEST_TIMEOUT).await,
-            Err(RequestBodyError::InvalidBody),
+            collect_request_body(body, 1024, TEST_TIMEOUT).await,
+            Err(ProxyError::InvalidRequest),
         );
     }
 
@@ -471,13 +496,14 @@ mod tests {
             stall: true,
         };
 
-        let result = validate_body(body, 1024, Duration::from_millis(50)).await;
+        let result = collect_request_body(body, 1024, Duration::from_millis(50)).await;
 
-        assert_eq!(result, Err(RequestBodyError::Timeout),);
+        assert_eq!(result, Err(ProxyError::RequestTimeout),);
     }
 
     #[tokio::test]
     async fn body_timeout_releases_request_permit() {
+        let test_upstream = TestUpstream::start().await;
         let requests = Arc::new(Semaphore::new(1));
 
         let body = TestBody {
@@ -485,8 +511,15 @@ mod tests {
             stall: true,
         };
 
-        let response =
-            process_request(body, Arc::clone(&requests), 1024, Duration::from_millis(50)).await;
+        let response = process_request(
+            Request::new(body),
+            Arc::clone(&requests),
+            test_upstream.upstream(),
+            MAX_REQUEST_BODY_SIZE,
+            REQUEST_BODY_TIMEOUT,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT,);
 
@@ -495,6 +528,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_active_request_restores_capacity() {
+        let test_upstream = TestUpstream::start().await;
         let requests = Arc::new(Semaphore::new(1));
 
         let body = TestBody {
@@ -502,8 +536,13 @@ mod tests {
             stall: true,
         };
 
-        let active_request =
-            process_request(body, Arc::clone(&requests), 1024, Duration::from_secs(60));
+        let active_request = process_request(
+            Request::new(body),
+            Arc::clone(&requests),
+            test_upstream.upstream(),
+            MAX_REQUEST_BODY_SIZE,
+            REQUEST_BODY_TIMEOUT,
+        );
 
         let mut active_request = Box::pin(active_request);
 
@@ -519,12 +558,14 @@ mod tests {
         assert_eq!(requests.available_permits(), 0);
 
         let rejected = process_request(
-            Full::new(Bytes::new()),
+            Request::new(Full::new(Bytes::new())),
             Arc::clone(&requests),
-            1024,
-            TEST_TIMEOUT,
+            test_upstream.upstream(),
+            MAX_REQUEST_BODY_SIZE,
+            REQUEST_BODY_TIMEOUT,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE,);
 
@@ -533,12 +574,14 @@ mod tests {
         assert_eq!(requests.available_permits(), 1);
 
         let accepted = process_request(
-            Full::new(Bytes::new()),
+            Request::new(Full::new(Bytes::new())),
             Arc::clone(&requests),
-            1024,
-            TEST_TIMEOUT,
+            test_upstream.upstream(),
+            MAX_REQUEST_BODY_SIZE,
+            REQUEST_BODY_TIMEOUT,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(accepted.status(), StatusCode::OK);
         assert_eq!(requests.available_permits(), 1);
@@ -546,20 +589,55 @@ mod tests {
 
     #[tokio::test]
     async fn repeated_invalid_requests_do_not_leak_permits() {
-        let requests = Arc::new(Semaphore::new(4));
+        let test_upstream = TestUpstream::start().await;
+        let requests = Arc::new(Semaphore::new(1));
 
-        for _ in 0..100 {
+        let max_size = 1024;
+
+        for iteration in 0..100 {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .body(Full::new(Bytes::from(vec![0u8; max_size + 1])))
+                .unwrap();
+
             let response = process_request(
-                Full::new(Bytes::from(vec![0; 1025])),
+                request,
                 Arc::clone(&requests),
-                1024,
+                test_upstream.upstream(),
+                max_size,
                 TEST_TIMEOUT,
             )
-            .await;
+            .await
+            .unwrap();
 
-            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE,);
+            assert_eq!(
+                response.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Unexpected status at iteration {iteration}",
+            );
 
-            assert_eq!(requests.available_permits(), 4);
+            assert_eq!(
+                requests.available_permits(),
+                1,
+                "Permit leaked at iteration {iteration}",
+            );
         }
+
+        assert_eq!(test_upstream.request_count(), 0);
+
+        let response = process_request(
+            Request::new(Full::new(Bytes::new())),
+            Arc::clone(&requests),
+            test_upstream.upstream(),
+            max_size,
+            TEST_TIMEOUT,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(requests.available_permits(), 1);
+        assert_eq!(test_upstream.request_count(), 1);
     }
 }

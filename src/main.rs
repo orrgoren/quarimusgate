@@ -1,6 +1,10 @@
 mod config;
 mod http;
+mod proxy;
 mod tls;
+
+#[cfg(test)]
+mod test_support;
 
 use std::error::Error;
 use std::io;
@@ -20,7 +24,7 @@ const MAX_CONNECTIONS: usize = 128;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
-const MAX_CONCURRENT_REQUESTS: usize = 256;
+const MAX_CONCURRENT_REQUESTS: usize = 32;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -28,6 +32,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut sigterm = signal(SignalKind::terminate())?;
 
     let config = config::Config::from_env()?;
+
+    let upstream = Arc::new(proxy::Upstream::new(&config.upstream)?);
 
     let acceptor = tls::create_acceptor(
         Path::new("certs/server.crt"),
@@ -101,6 +107,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 let acceptor = acceptor.clone();
                 let requests = Arc::clone(&requests);
                 let shutdown = shutdown_rx.clone();
+                let upstream = Arc::clone(&upstream);
 
                 tasks.spawn(async move {
                     let _permit = permit;
@@ -111,6 +118,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         CONNECTION_TIMEOUT,
                         requests,
                         shutdown,
+                        upstream
                     )
                     .await
                     {
@@ -159,6 +167,7 @@ async fn handle_tls_connection(
     handshake_timeout: Duration,
     requests: Arc<Semaphore>,
     mut shutdown: watch::Receiver<bool>,
+    upstream: Arc<proxy::Upstream>,
 ) -> io::Result<()> {
     let stream = tokio::select! {
         biased;
@@ -189,7 +198,7 @@ async fn handle_tls_connection(
         connection.alpn_protocol().map(String::from_utf8_lossy),
     );
 
-    http::serve(stream, requests, shutdown).await
+    http::serve(stream, requests, shutdown, upstream).await
 }
 
 #[cfg(test)]
