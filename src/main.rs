@@ -1,7 +1,7 @@
+mod config;
 mod http;
 mod tls;
 
-use std::env;
 use std::error::Error;
 use std::io;
 use std::path::Path;
@@ -27,19 +27,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
 
-    let policy = match env::var("QUARIMUSGATE_TLS_POLICY") {
-        Ok(value) => value.parse::<tls::TlsPolicy>()?,
-        Err(env::VarError::NotPresent) => tls::TlsPolicy::default(),
-        Err(error) => return Err(error.into()),
-    };
+    let config = config::Config::from_env()?;
 
     let acceptor = tls::create_acceptor(
         Path::new("certs/server.crt"),
         Path::new("certs/server.key"),
-        policy,
+        config.tls_policy,
     )?;
 
-    println!("TLS 1.3 configuration loaded: policy={policy:?}");
+    println!(
+        "TLS 1.3 configuration loaded: policy={:?}",
+        config.tls_policy
+    );
+
+    println!("Upstream configuration loaded: {}", config.upstream);
+
+    eprintln!("WARNING: upstream transport is plaintext HTTP");
 
     let listener = TcpListener::bind(LISTEN_ADDR).await?;
 
