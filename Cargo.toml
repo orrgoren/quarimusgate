@@ -33,4 +33,3 @@ unsafe_code = "forbid"
 
 [dev-dependencies]
 rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "aws_lc_rs"] }
-hyper = { version = "1", default-features = false, features = ["client", "http2"] }
