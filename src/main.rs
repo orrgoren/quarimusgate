@@ -139,7 +139,7 @@ async fn handle_tls_connection(
     let connection = stream.get_ref().1;
 
     println!(
-        "TLS handshake completed: version={:?}, group={:?}, cipher={:?}",
+        "TLS handshake completed: version={:?}, group={:?}, cipher={:?}, alpn={:?}",
         connection.protocol_version(),
         connection
             .negotiated_key_exchange_group()
@@ -147,6 +147,7 @@ async fn handle_tls_connection(
         connection
             .negotiated_cipher_suite()
             .map(|suite| suite.suite()),
+        connection.alpn_protocol().map(String::from_utf8_lossy),
     );
 
     timeout(handshake_timeout, stream.shutdown()).await??;
