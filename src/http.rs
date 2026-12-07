@@ -9,14 +9,31 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tokio_rustls::server::TlsStream;
 
 const HTTP1_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP1_MAX_BUFFER_SIZE: usize = 32 * 1024;
 const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 32;
 const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
+const HTTP_CONNECTION_MAX_LIFETIME: Duration = Duration::from_secs(300);
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn serve(stream: TlsStream<TcpStream>) -> io::Result<()> {
+    serve_with_deadline(stream, HTTP_CONNECTION_MAX_LIFETIME).await
+}
+
+async fn serve_with_deadline(
+    stream: TlsStream<TcpStream>,
+    max_lifetime: Duration,
+) -> io::Result<()> {
+    timeout(max_lifetime, serve_connection(stream))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP connection lifetime exceeded"))?
+}
+
+async fn serve_connection(stream: TlsStream<TcpStream>) -> io::Result<()> {
     let use_http2 = match stream.get_ref().1.alpn_protocol() {
         Some(b"h2") => true,
         Some(b"http/1.1") | None => false,
@@ -36,6 +53,8 @@ pub async fn serve(stream: TlsStream<TcpStream>) -> io::Result<()> {
             .timer(TokioTimer::new())
             .max_concurrent_streams(HTTP2_MAX_CONCURRENT_STREAMS)
             .max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
+            .keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
+            .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
             .serve_connection(io, service)
             .await
     } else {
