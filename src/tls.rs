@@ -558,4 +558,62 @@ mod tests {
             Some(NamedGroup::X25519MLKEM768),
         );
     }
+
+    #[tokio::test]
+    async fn classical_policy_accepts_classical_client() {
+        let (acceptor, certificate) = test_server_with_policy(TlsPolicy::Classical);
+
+        let connector = test_client(
+            trusted_roots(certificate),
+            vec![aws_lc_rs::kx_group::X25519],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let server = server.unwrap();
+        let client = client.unwrap();
+
+        assert_eq!(
+            server
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519),
+        );
+
+        assert_eq!(
+            client
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519),
+        );
+    }
+
+    #[tokio::test]
+    async fn classical_policy_rejects_hybrid_only_client() {
+        let (acceptor, certificate) = test_server_with_policy(TlsPolicy::Classical);
+
+        let connector = test_client(
+            trusted_roots(certificate),
+            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let error = server.expect_err("classical policy must reject hybrid-only clients");
+
+        assert!(matches!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::NoKxGroupsInCommon
+            ))
+        ));
+
+        assert!(client.is_err());
+    }
 }
