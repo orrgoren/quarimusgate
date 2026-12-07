@@ -24,7 +24,10 @@ fn build_server_config(
 ) -> Result<ServerConfig, rustls::Error> {
     let mut provider = aws_lc_rs::default_provider();
 
-    provider.kx_groups = vec![aws_lc_rs::kx_group::X25519];
+    provider.kx_groups = vec![
+        aws_lc_rs::kx_group::X25519MLKEM768,
+        aws_lc_rs::kx_group::X25519,
+    ];
 
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -214,7 +217,7 @@ mod tests {
 
         let connector = test_client(
             trusted_roots(certificate),
-            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            vec![aws_lc_rs::kx_group::SECP256R1],
         );
 
         let (server, client) = handshake(acceptor, connector, "localhost").await;
@@ -278,6 +281,80 @@ mod tests {
                 .get_ref()
                 .and_then(|e| e.downcast_ref::<rustls::Error>())
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn tls13_hybrid_handshake_succeeds() {
+        let (acceptor, certificate) = test_server();
+
+        let connector = test_client(
+            trusted_roots(certificate),
+            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let server = server.unwrap();
+        let client = client.unwrap();
+
+        assert_eq!(
+            server.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3),
+        );
+
+        assert_eq!(
+            server
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519MLKEM768),
+        );
+
+        assert_eq!(
+            client
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519MLKEM768),
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_key_exchange_is_preferred() {
+        let (acceptor, certificate) = test_server();
+
+        let connector = test_client(
+            trusted_roots(certificate),
+            vec![
+                aws_lc_rs::kx_group::X25519MLKEM768,
+                aws_lc_rs::kx_group::X25519,
+            ],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let server = server.unwrap();
+        let client = client.unwrap();
+
+        assert_eq!(
+            server
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519MLKEM768),
+        );
+
+        assert_eq!(
+            client
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519MLKEM768),
         );
     }
 }
