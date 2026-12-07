@@ -104,6 +104,64 @@ async fn handshake(
     .expect("TLS handshake exceeded test deadline")
 }
 
+async fn raw_http1_exchange(request: &[u8], test_upstream: &TestUpstream) -> String {
+    let (acceptor, certificate) = test_server_with_policy(TlsPolicy::RequirePq);
+
+    let connector = test_client_with_alpn(
+        trusted_roots(certificate),
+        vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        vec![b"http/1.1".to_vec()],
+    );
+
+    let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+    let server = server.unwrap();
+    let mut client = client.unwrap();
+
+    let requests = Arc::new(Semaphore::new(1));
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let server_task = crate::http::serve_with_deadline(
+        server,
+        Arc::clone(&requests),
+        TEST_TIMEOUT,
+        shutdown_rx,
+        test_upstream.upstream(),
+    );
+
+    let client_task = async {
+        client.write_all(request).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut response = Vec::new();
+
+        client.read_to_end(&mut response).await.unwrap();
+
+        String::from_utf8(response).unwrap()
+    };
+
+    let (server_result, response) = timeout(TEST_TIMEOUT, async {
+        tokio::join!(server_task, client_task)
+    })
+    .await
+    .expect("Raw HTTP exchange exceeded deadline");
+
+    if let Err(error) = server_result {
+        assert_ne!(
+            error.kind(),
+            io::ErrorKind::TimedOut,
+            "HTTP parser did not terminate the connection",
+        );
+
+        eprintln!("Server terminated exchange: {error}");
+    }
+
+    assert_eq!(requests.available_permits(), 1);
+
+    response
+}
+
 struct ControlledBody {
     receiver: mpsc::Receiver<Bytes>,
 }
@@ -1300,4 +1358,127 @@ async fn http2_shutdown_drains_active_request() {
     assert_eq!(test_upstream.request_count(), 1);
 
     drop(sender);
+}
+
+#[tokio::test]
+async fn wire_invalid_content_length_is_rejected() {
+    let upstream = TestUpstream::start().await;
+
+    let response = raw_http1_exchange(
+        b"POST / HTTP/1.1\r\n\
+          Host: localhost\r\n\
+          Content-Length: invalid\r\n\
+          Connection: close\r\n\
+          \r\n",
+        &upstream,
+    )
+    .await;
+
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "Unexpected response: {response}",
+    );
+
+    assert_eq!(upstream.request_count(), 0);
+}
+
+#[tokio::test]
+async fn wire_overflowing_content_length_is_rejected() {
+    let upstream = TestUpstream::start().await;
+
+    let response = raw_http1_exchange(
+        b"POST / HTTP/1.1\r\n\
+          Host: localhost\r\n\
+          Content-Length: 18446744073709551616\r\n\
+          Connection: close\r\n\
+          \r\n",
+        &upstream,
+    )
+    .await;
+
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "Unexpected response: {response}",
+    );
+
+    assert_eq!(upstream.request_count(), 0);
+}
+
+#[tokio::test]
+async fn wire_conflicting_content_lengths_are_rejected() {
+    let upstream = TestUpstream::start().await;
+
+    let response = raw_http1_exchange(
+        b"POST / HTTP/1.1\r\n\
+          Host: localhost\r\n\
+          Content-Length: 4\r\n\
+          Content-Length: 8\r\n\
+          Connection: close\r\n\
+          \r\n\
+          test",
+        &upstream,
+    )
+    .await;
+
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "Unexpected response: {response}",
+    );
+
+    assert_eq!(upstream.request_count(), 0);
+}
+
+#[tokio::test]
+async fn wire_malformed_chunked_body_is_rejected() {
+    let upstream = TestUpstream::start().await;
+
+    let response = raw_http1_exchange(
+        b"POST / HTTP/1.1\r\n\
+          Host: localhost\r\n\
+          Transfer-Encoding: chunked\r\n\
+          Connection: close\r\n\
+          \r\n\
+          Z\r\n\
+          test\r\n\
+          0\r\n\r\n",
+        &upstream,
+    )
+    .await;
+
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "Unexpected response: {response}",
+    );
+
+    assert_eq!(upstream.request_count(), 0);
+}
+
+#[tokio::test]
+async fn wire_valid_chunked_request_is_forwarded() {
+    let upstream = TestUpstream::start().await;
+
+    let response = raw_http1_exchange(
+        b"POST / HTTP/1.1\r\n\
+          Host: localhost\r\n\
+          Transfer-Encoding: chunked\r\n\
+          Connection: close\r\n\
+          \r\n\
+          5\r\n\
+          hello\r\n\
+          0\r\n\r\n",
+        &upstream,
+    )
+    .await;
+
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "Unexpected response: {response}",
+    );
+
+    let (_, body) = response
+        .split_once("\r\n\r\n")
+        .expect("Missing response header boundary");
+
+    assert_eq!(body.as_bytes(), UPSTREAM_RESPONSE);
+    assert_eq!(upstream.request_count(), 1);
 }
