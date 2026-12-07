@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -9,6 +10,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::server::TlsStream;
 
@@ -47,20 +49,24 @@ impl RequestBodyError {
     }
 }
 
-pub async fn serve(stream: TlsStream<TcpStream>) -> io::Result<()> {
-    serve_with_deadline(stream, HTTP_CONNECTION_MAX_LIFETIME).await
+pub async fn serve(stream: TlsStream<TcpStream>, requests: Arc<Semaphore>) -> io::Result<()> {
+    serve_with_deadline(stream, requests, HTTP_CONNECTION_MAX_LIFETIME).await
 }
 
 async fn serve_with_deadline(
     stream: TlsStream<TcpStream>,
+    requests: Arc<Semaphore>,
     max_lifetime: Duration,
 ) -> io::Result<()> {
-    timeout(max_lifetime, serve_connection(stream))
+    timeout(max_lifetime, serve_connection(stream, requests))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP connection lifetime exceeded"))?
 }
 
-async fn serve_connection(stream: TlsStream<TcpStream>) -> io::Result<()> {
+async fn serve_connection(
+    stream: TlsStream<TcpStream>,
+    requests: Arc<Semaphore>,
+) -> io::Result<()> {
     let use_http2 = match stream.get_ref().1.alpn_protocol() {
         Some(b"h2") => true,
         Some(b"http/1.1") | None => false,
@@ -73,7 +79,7 @@ async fn serve_connection(stream: TlsStream<TcpStream>) -> io::Result<()> {
     };
 
     let io = TokioIo::new(stream);
-    let service = service_fn(handle_request);
+    let service = service_fn(move |request| handle_request(request, Arc::clone(&requests)));
 
     let result = if use_http2 {
         http2::Builder::new(TokioExecutor::new())
@@ -134,20 +140,37 @@ where
         .map_err(|_| RequestBodyError::Timeout)?
 }
 
-async fn handle_request(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
-    let result = validate_body(
+async fn handle_request(
+    request: Request<Incoming>,
+    requests: Arc<Semaphore>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    Ok(process_request(
         request.into_body(),
+        requests,
         MAX_REQUEST_BODY_SIZE,
         REQUEST_BODY_TIMEOUT,
     )
-    .await;
+    .await)
+}
 
-    let response = match result {
-        Ok(()) => text_response(StatusCode::OK, b"QuarimusGate\n"),
-        Err(error) => text_response(error.status_code(), error.message()),
+async fn process_request<B>(
+    body: B,
+    requests: Arc<Semaphore>,
+    max_body_size: usize,
+    body_timeout: Duration,
+) -> Response<Full<Bytes>>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let Ok(_permit) = requests.try_acquire_owned() else {
+        return text_response(StatusCode::SERVICE_UNAVAILABLE, b"Service unavailable\n");
     };
 
-    Ok(response)
+    match validate_body(body, max_body_size, body_timeout).await {
+        Ok(()) => text_response(StatusCode::OK, b"QuarimusGate\n"),
+        Err(error) => text_response(error.status_code(), error.message()),
+    }
 }
 
 fn text_response(status: StatusCode, message: &'static [u8]) -> Response<Full<Bytes>> {
@@ -216,5 +239,91 @@ mod tests {
             RequestBodyError::InvalidBody.status_code(),
             StatusCode::BAD_REQUEST,
         );
+    }
+
+    #[tokio::test]
+    async fn request_is_admitted_when_capacity_is_available() {
+        let requests = Arc::new(Semaphore::new(1));
+
+        let response = process_request(
+            Full::new(Bytes::new()),
+            Arc::clone(&requests),
+            1024,
+            TEST_TIMEOUT,
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(requests.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn request_is_rejected_when_capacity_is_exhausted() {
+        let requests = Arc::new(Semaphore::new(1));
+
+        let permit = Arc::clone(&requests).try_acquire_owned().unwrap();
+
+        let response = process_request(
+            Full::new(Bytes::new()),
+            Arc::clone(&requests),
+            1024,
+            TEST_TIMEOUT,
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE,);
+
+        assert_eq!(requests.available_permits(), 0);
+
+        drop(permit);
+
+        assert_eq!(requests.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn request_is_admitted_after_capacity_recovers() {
+        let requests = Arc::new(Semaphore::new(1));
+
+        let permit = Arc::clone(&requests).try_acquire_owned().unwrap();
+
+        let rejected = process_request(
+            Full::new(Bytes::new()),
+            Arc::clone(&requests),
+            1024,
+            TEST_TIMEOUT,
+        )
+        .await;
+
+        assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE,);
+
+        drop(permit);
+
+        let accepted = process_request(
+            Full::new(Bytes::new()),
+            Arc::clone(&requests),
+            1024,
+            TEST_TIMEOUT,
+        )
+        .await;
+
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert_eq!(requests.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_request_releases_admission_permit() {
+        let requests = Arc::new(Semaphore::new(1));
+
+        let response = process_request(
+            Full::new(Bytes::from(vec![0; 1025])),
+            Arc::clone(&requests),
+            1024,
+            TEST_TIMEOUT,
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE,);
+
+        assert_eq!(requests.available_permits(), 1);
     }
 }

@@ -295,9 +295,14 @@ mod tests {
         let _client = TcpStream::connect(address).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
 
-        let error = crate::handle_tls_connection(server, acceptor, Duration::from_millis(100))
-            .await
-            .expect_err("idle TLS handshake must time out");
+        let error = crate::handle_tls_connection(
+            server,
+            acceptor,
+            Duration::from_millis(100),
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        )
+        .await
+        .expect_err("idle TLS handshake must time out");
 
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
@@ -319,9 +324,14 @@ mod tests {
             .await
             .unwrap();
 
-        let error = crate::handle_tls_connection(server, acceptor, TEST_TIMEOUT)
-            .await
-            .expect_err("plaintext connection must be rejected");
+        let error = crate::handle_tls_connection(
+            server,
+            acceptor,
+            TEST_TIMEOUT,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        )
+        .await
+        .expect_err("plaintext connection must be rejected");
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 

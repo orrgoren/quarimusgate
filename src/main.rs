@@ -20,6 +20,7 @@ const MAX_CONNECTIONS: usize = 128;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAX_CONCURRENT_REQUESTS: usize = 256;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -42,6 +43,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let listener = TcpListener::bind(LISTEN_ADDR).await?;
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let requests = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
     let mut tasks = JoinSet::new();
 
     println!("QuarimusGate listening on {}", listener.local_addr()?);
@@ -90,11 +92,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 };
 
                 let acceptor = acceptor.clone();
+                let requests = Arc::clone(&requests);
+
                 tasks.spawn(async move {
                     let _permit = permit;
 
-                    if let Err(error) =
-                        handle_tls_connection(stream, acceptor, CONNECTION_TIMEOUT).await
+                    if let Err(error) = handle_tls_connection(
+                        stream,
+                        acceptor,
+                        CONNECTION_TIMEOUT,
+                        requests,
+                    )
+                    .await
                     {
                         eprintln!("Connection {peer_addr} failed: {error}");
                     }
@@ -133,6 +142,7 @@ async fn handle_tls_connection(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     handshake_timeout: Duration,
+    requests: Arc<Semaphore>,
 ) -> io::Result<()> {
     let stream = timeout(handshake_timeout, acceptor.accept(stream)).await??;
 
@@ -150,7 +160,7 @@ async fn handle_tls_connection(
         connection.alpn_protocol().map(String::from_utf8_lossy),
     );
 
-    http::serve(stream).await
+    http::serve(stream, requests).await
 }
 
 #[cfg(test)]
