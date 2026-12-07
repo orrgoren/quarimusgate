@@ -616,4 +616,41 @@ mod tests {
 
         assert!(client.is_err());
     }
+
+    #[tokio::test]
+    async fn prefer_pq_allows_classical_first_client() {
+        let (acceptor, certificate) = test_server_with_policy(TlsPolicy::PreferPq);
+
+        let connector = test_client(
+            trusted_roots(certificate),
+            vec![
+                aws_lc_rs::kx_group::X25519,
+                aws_lc_rs::kx_group::X25519MLKEM768,
+            ],
+        );
+
+        let (server, client) = handshake(acceptor, connector, "localhost").await;
+
+        let server = server.unwrap();
+        let client = client.unwrap();
+
+        let server_group = server
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|group| group.name());
+
+        let client_group = client
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|group| group.name());
+
+        assert_eq!(server_group, client_group);
+
+        assert!(matches!(
+            server_group,
+            Some(NamedGroup::X25519) | Some(NamedGroup::X25519MLKEM768)
+        ));
+    }
 }
